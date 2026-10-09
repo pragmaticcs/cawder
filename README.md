@@ -1,9 +1,18 @@
-# Cawder
+<div align="center">
+<img src="assets/banner.png" alt="Banner">
+</div>
 
-Cawder is a minimal coding agent harness designed primarily for local models, while also supporting cloud providers exposing an OpenAI-compatible API.
+---
+<div align="center">
+<h3>Cawder is a minimal coding agent harness designed for work with local models.<h4>
+</div>
 
+<div align="center">
 <img src="demo/tldr.gif" alt="Cawder TUI Demo" width="800">
-    
+</div>
+
+---
+
 ## Features
 
 - **Agent Capabilities**: provides the model with unsandboxed tools for reading, writing, editing files and command execution.
