@@ -14,6 +14,17 @@ import (
 	"github.com/pragmaticcs/cawder/internal/core/common"
 )
 
+type SamplingParams struct {
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	MinP              *float64
+	RepetitionPenalty *float64
+	PresencePenalty   *float64
+	FrequencyPenalty  *float64
+	Extra             map[string]any
+}
+
 type OpenAIClient struct {
 	api openai.Client
 }
@@ -25,7 +36,6 @@ type OpenAIResponse struct {
 }
 
 func NewOpenAIClient(baseUrl string, apiKey string) *OpenAIClient {
-	// Custom HTTP client that cleans SSE keep-alive comments from local servers
 	httpClient := &http.Client{
 		Transport: &sseFilterTransport{
 			base: http.DefaultTransport,
@@ -42,12 +52,57 @@ func NewOpenAIClient(baseUrl string, apiKey string) *OpenAIClient {
 	}
 }
 
-func (c *OpenAIClient) Invoke(ctx context.Context, modelName string, messages []openai.ChatCompletionMessageParamUnion, tools []openai.ChatCompletionToolParam) <-chan OpenAIResponse {
-	stream := c.api.Chat.Completions.NewStreaming(ctx, openai.ChatCompletionNewParams{
+func (c *OpenAIClient) Invoke(
+	ctx context.Context,
+	modelName string,
+	messages []openai.ChatCompletionMessageParamUnion,
+	tools []openai.ChatCompletionToolParam,
+	sampling SamplingParams,
+) <-chan OpenAIResponse {
+	params := openai.ChatCompletionNewParams{
 		Model:    modelName,
 		Messages: messages,
-		Tools:    tools,
-	})
+	}
+
+	if len(tools) > 0 {
+		params.Tools = tools
+	}
+
+	// Standard OpenAI sampling parameters
+	if sampling.Temperature != nil {
+		params.Temperature = openai.Float(*sampling.Temperature)
+	}
+	if sampling.TopP != nil {
+		params.TopP = openai.Float(*sampling.TopP)
+	}
+	if sampling.PresencePenalty != nil {
+		params.PresencePenalty = openai.Float(*sampling.PresencePenalty)
+	}
+	if sampling.FrequencyPenalty != nil {
+		params.FrequencyPenalty = openai.Float(*sampling.FrequencyPenalty)
+	}
+
+	// Non-standard/local engine options (llama.cpp, mistral.rs, vLLM, Ollama)
+	var opts []option.RequestOption
+	if sampling.TopK != nil {
+		opts = append(opts, option.WithJSONSet("top_k", *sampling.TopK))
+	}
+	if sampling.MinP != nil {
+		opts = append(opts, option.WithJSONSet("min_p", *sampling.MinP))
+	}
+	if sampling.RepetitionPenalty != nil {
+		// llama.cpp expects "repeat_penalty"
+		// mistral.rs expects "repetition_penalty"
+		opts = append(opts,
+			option.WithJSONSet("repeat_penalty", *sampling.RepetitionPenalty),
+			option.WithJSONSet("repetition_penalty", *sampling.RepetitionPenalty),
+		)
+	}
+	for k, v := range sampling.Extra {
+		opts = append(opts, option.WithJSONSet(k, v))
+	}
+
+	stream := c.api.Chat.Completions.NewStreaming(ctx, params, opts...)
 
 	out := make(chan OpenAIResponse)
 	go func() {
@@ -123,6 +178,7 @@ func newSSEFilterReader(rc io.ReadCloser) io.ReadCloser {
 			if len(line) > 0 {
 				trimmed := bytes.TrimSpace(line)
 				if len(trimmed) > 0 && trimmed[0] == ':' {
+					// SSE comment (e.g. keep-alive ping) - drop it
 				} else if len(trimmed) == 0 {
 					if hasData {
 						eventBuffer.WriteByte('\n')

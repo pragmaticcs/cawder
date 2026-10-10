@@ -16,10 +16,21 @@ type (
 		System   string                `toml:"-"`
 	}
 	AgentModel struct {
-		Name    string `toml:"name"`
-		Url     string `toml:"url"`
-		Key     string `toml:"key"`
-		Context int    `toml:"context"`
+		Name    string                    `toml:"name"`
+		Url     string                    `toml:"url"`
+		Key     string                    `toml:"key,omitempty"`
+		Context int                       `toml:"context"`
+		Params  *AgentModelSamplingParams `toml:"params,omitempty"`
+	}
+	AgentModelSamplingParams struct {
+		Temperature       *float64       `toml:"temperature,omitempty"`
+		TopP              *float64       `toml:"top_p,omitempty"`
+		TopK              *int           `toml:"top_k,omitempty"`
+		MinP              *float64       `toml:"min_p,omitempty"`
+		RepetitionPenalty *float64       `toml:"repetition_penalty,omitempty"`
+		PresencePenalty   *float64       `toml:"presence_penalty,omitempty"`
+		FrequencyPenalty  *float64       `toml:"frequency_penalty,omitempty"`
+		Extra             map[string]any `toml:"extra,omitempty"`
 	}
 )
 
@@ -29,9 +40,18 @@ func DefaultAgentConfig() AgentConfig {
 		Models: map[string]AgentModel{
 			"local": {
 				Name:    "MODEL_NAME",
-				Url:     "URL",
-				Key:     "API_KEY",
+				Url:     "http://127.0.0.1:8080/v1",
+				Key:     "",
 				Context: 32000,
+				Params: &AgentModelSamplingParams{
+					Temperature:       new(0.6),
+					TopP:              new(0.95),
+					TopK:              new(40),
+					MinP:              new(0.05),
+					RepetitionPenalty: new(1.1),
+					PresencePenalty:   new(0.0),
+					FrequencyPenalty:  new(0.0),
+				},
 			},
 		},
 	}

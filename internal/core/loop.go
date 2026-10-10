@@ -116,6 +116,22 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 	return out, nil
 }
 
+func toClientSamplingParams(p *config.AgentModelSamplingParams) client.SamplingParams {
+	if p == nil {
+		return client.SamplingParams{}
+	}
+	return client.SamplingParams{
+		Temperature:       p.Temperature,
+		TopP:              p.TopP,
+		TopK:              p.TopK,
+		MinP:              p.MinP,
+		RepetitionPenalty: p.RepetitionPenalty,
+		PresencePenalty:   p.PresencePenalty,
+		FrequencyPenalty:  p.FrequencyPenalty,
+		Extra:             p.Extra,
+	}
+}
+
 func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) ([]parser.ToolCall, error) {
 	a.parser.Reset()
 
@@ -123,7 +139,14 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) ([]parse
 	if err != nil {
 		return nil, err
 	}
-	responseCh := a.client.Invoke(ctx, a.model.Name, messages, a.tools.ToOpenAI())
+
+	responseCh := a.client.Invoke(
+		ctx,
+		a.model.Name,
+		messages,
+		a.tools.ToOpenAI(),
+		toClientSamplingParams(a.model.Params),
+	)
 
 	turn := agentTurn{}
 	emit := func(ev parser.Event) bool {
