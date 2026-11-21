@@ -2,230 +2,151 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 )
 
 const (
-	maxSearchResults    = 100
-	maxSearchOutputSize = 100 * 1024
-	maxSearchLineBytes  = 10 * 1024 * 1024
+	maxSearchResults   = 100
+	maxSearchLineBytes = 10 * 1024 * 1024
 )
 
-type SearchTool struct{}
+type SearchTool struct{ sb *Sandbox }
 
-func NewSearchTool() *SearchTool {
-	return &SearchTool{}
-}
+func NewSearchTool(sb *Sandbox) *SearchTool { return &SearchTool{sb: sb} }
 
-func (t *SearchTool) Name() string {
-	return "search"
-}
+func (t *SearchTool) Name() string { return "search" }
 
 func (t *SearchTool) Description() string {
-	return "Searches files for a literal text string. " +
-		"Path may be a file or directory. Directory searches are recursive. " +
-		"Returns matching file paths and 1-based line numbers, up to 100 matches."
+	return "Search files recursively for a literal substring. Returns file:line:text."
 }
 
 func (t *SearchTool) Schema() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"query": map[string]any{
-				"type":        "string",
-				"description": "Literal text to search for.",
-			},
-			"path": map[string]any{
-				"type":        "string",
-				"description": "File or directory to search. Defaults to the current directory.",
-			},
-			"max_results": map[string]any{
-				"type":        "integer",
-				"description": "Maximum number of matches to return. Defaults to 100.",
-			},
-		},
-		"required":             []string{"query"},
-		"additionalProperties": false,
-	}
+	return schemaObject(map[string]any{
+		"query": schemaProp("string", "Literal text to find."),
+		"path":  schemaProp("string", "File or directory relative to the working directory. Defaults to '.'."),
+	}, "query")
 }
 
 func (t *SearchTool) Call(ctx context.Context, args json.RawMessage) (ToolCallResult, error) {
 	var input struct {
-		Query      string `json:"query"`
-		Path       string `json:"path"`
-		MaxResults *int   `json:"max_results"`
+		Query string `json:"query"`
+		Path  string `json:"path"`
 	}
-
-	if err := json.Unmarshal(args, &input); err != nil {
-		return ToolCallResult{
-			Content: "error: invalid arguments: " + err.Error(),
-			Error:   true,
-		}, nil
+	if res, ok := decodeArgs(ctx, args, &input); !ok {
+		return res, nil
 	}
-
 	if input.Query == "" {
-		return ToolCallResult{
-			Content: "error: query is required",
-			Error:   true,
-		}, nil
+		return errResult("query is required")
 	}
 
 	root := input.Path
 	if root == "" {
 		root = "."
 	}
-
-	maxResults := maxSearchResults
-	if input.MaxResults != nil {
-		if *input.MaxResults <= 0 {
-			return ToolCallResult{
-				Content: "error: max_results must be greater than 0",
-				Error:   true,
-			}, nil
-		}
-		maxResults = min(*input.MaxResults, maxSearchResults)
-	}
-
-	info, err := os.Stat(root)
+	rel, err := t.sb.Resolve(root)
 	if err != nil {
-		return ToolCallResult{
-			Content: fmt.Sprintf("error: failed to access %s: %v", root, err),
-			Error:   true,
-		}, nil
+		return errResult("%v", err)
+	}
+	info, err := t.sb.Stat(root)
+	if err != nil {
+		return errResult("failed to access %s: %v", root, err)
 	}
 
-	var files []string
-
-	if info.IsDir() {
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-
-			if d.IsDir() {
-				switch d.Name() {
-				case ".git", ".hg", ".svn", "node_modules", "vendor":
-					if path != root {
-						return filepath.SkipDir
-					}
-				}
-				return nil
-			}
-
-			if d.Type().IsRegular() {
-				files = append(files, path)
-			}
-
-			return nil
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return ToolCallResult{
-					Content: "error: search cancelled",
-					Error:   true,
-				}, nil
-			}
-
-			return ToolCallResult{
-				Content: fmt.Sprintf("error: failed to walk %s: %v", root, err),
-				Error:   true,
-			}, nil
-		}
-	} else {
-		files = []string{root}
-	}
+	slashRel := filepath.ToSlash(rel)
+	fsys := t.sb.FS()
 
 	var b strings.Builder
 	matches := 0
 	truncated := false
 
-	for _, path := range files {
-		if err := ctx.Err(); err != nil {
-			return ToolCallResult{
-				Content: "error: search cancelled",
-				Error:   true,
-			}, nil
-		}
-
-		f, err := os.Open(path)
+	scanOne := func(fsPath string) {
+		f, err := fsys.Open(fsPath)
 		if err != nil {
-			continue
+			return
 		}
+		defer f.Close()
+
+		displayPath := fsPath
+		if info.IsDir() && slashRel != "." {
+			displayPath = strings.TrimPrefix(fsPath, slashRel+"/")
+		}
+		displayPath = filepath.FromSlash(displayPath)
 
 		scanner := bufio.NewScanner(f)
 		scanner.Buffer(make([]byte, 64*1024), maxSearchLineBytes)
-
 		lineNo := 0
-
 		for scanner.Scan() {
+			raw := scanner.Bytes()
+			if bytes.IndexByte(raw, 0) >= 0 {
+				return
+			}
 			lineNo++
-
-			line := scanner.Text()
+			line := string(raw)
 			if !strings.Contains(line, input.Query) {
 				continue
 			}
-
-			resultPath := path
-			if info.IsDir() {
-				resultPath, _ = filepath.Rel(root, path)
-				if resultPath == "." {
-					resultPath = path
-				}
-			}
-
-			entry := fmt.Sprintf("%s:%d:%s\n", resultPath, lineNo, line)
-
-			if matches >= maxResults ||
-				b.Len()+len(entry) > maxSearchOutputSize {
+			entry := fmt.Sprintf("%s:%d:%s\n", displayPath, lineNo, line)
+			if matches >= maxSearchResults || b.Len()+len(entry) > maxToolOutputBytes {
 				truncated = true
-				break
+				return
 			}
-
 			b.WriteString(entry)
 			matches++
 		}
+	}
 
-		_ = f.Close()
-
-		if truncated {
-			break
+	if !info.IsDir() {
+		scanOne(slashRel)
+	} else {
+		walkErr := fs.WalkDir(fsys, slashRel, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if p == slashRel {
+					return err
+				}
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if d.IsDir() {
+				if p != slashRel {
+					switch d.Name() {
+					case ".git", ".hg", ".svn", "node_modules", "vendor", ".venv", "__pycache__":
+						return fs.SkipDir
+					}
+				}
+				return nil
+			}
+			if d.Type().IsRegular() {
+				scanOne(p)
+				if truncated {
+					return fs.SkipAll
+				}
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if ctx.Err() != nil {
+				return errResult("operation cancelled")
+			}
+			return errResult("failed to walk %s: %v", root, walkErr)
 		}
 	}
 
-	if err := ctx.Err(); err != nil {
-		return ToolCallResult{
-			Content: "error: search cancelled",
-			Error:   true,
-		}, nil
+	if ctx.Err() != nil {
+		return errResult("operation cancelled")
 	}
-
 	if matches == 0 {
-		return ToolCallResult{
-			Content: fmt.Sprintf("no matches for %q", input.Query),
-			MainArg: root,
-		}, nil
+		return okResult(root, fmt.Sprintf("no matches for %q", input.Query))
 	}
-
 	if truncated {
-		b.WriteString(fmt.Sprintf(
-			"[results truncated at %d matches or %d bytes]",
-			maxResults,
-			maxSearchOutputSize,
-		))
+		fmt.Fprintf(&b, "[results truncated at %d matches or %d bytes]", maxSearchResults, maxToolOutputBytes)
 	}
-
-	return ToolCallResult{
-		Content: b.String(),
-		MainArg: root,
-	}, nil
+	return okResult(root, b.String())
 }

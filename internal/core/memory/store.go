@@ -56,11 +56,17 @@ func (s *Store) Close() error {
 	if s.f == nil {
 		return nil
 	}
-	if err := s.w.Flush(); err != nil {
-		_ = s.f.Close()
+	f := s.f
+	w := s.w
+	s.f = nil
+	s.w = nil
+	s.enc = nil
+
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("flush store: %w", err)
 	}
-	return s.f.Close()
+	return f.Close()
 }
 
 func LoadHistory(path string) ([]Message, error) {

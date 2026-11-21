@@ -13,6 +13,9 @@ type Model struct {
 	streaming *message.Model
 	ready     bool
 
+	width  int
+	height int
+
 	toolIndex map[string]int
 
 	renderers styles.Renderers
@@ -29,19 +32,40 @@ func (m Model) Init() tea.Cmd {
 	return nil
 }
 
+func newViewportKeyMap() viewport.KeyMap {
+	km := viewport.DefaultKeyMap()
+	km.Down.SetKeys("down")
+	km.Up.SetKeys("up")
+	km.HalfPageDown.SetKeys("ctrl+d")
+	km.HalfPageUp.SetKeys("ctrl+u")
+	km.PageDown.SetKeys("pgdown")
+	km.PageUp.SetKeys("pgup")
+	return km
+}
+
 func (m *Model) SetSize(width, height int) {
-	if width < 0 {
-		width = 0
+	width = max(width, 0)
+	height = max(height, 0)
+	if m.ready && m.width == width && m.height == height {
+		return
 	}
-	if height < 0 {
-		height = 0
-	}
+
+	wasAtBottom := !m.ready || m.viewport.AtBottom()
+	widthChanged := !m.ready || m.width != width
+	m.width = width
+	m.height = height
+
 	if !m.ready {
 		m.viewport = viewport.New(width, height)
+		m.viewport.KeyMap = newViewportKeyMap()
 		m.ready = true
 	} else {
 		m.viewport.Width = width
 		m.viewport.Height = height
 	}
-	m.renderers = styles.NewRenderers(width - 4)
+
+	if widthChanged {
+		m.renderers = styles.NewRenderers(width)
+	}
+	m.sync(wasAtBottom)
 }

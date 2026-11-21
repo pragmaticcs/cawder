@@ -4,26 +4,46 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/glamour"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/pragmaticcs/cawder/internal/ui/styles"
 )
 
-func (m Model) View(renderers styles.Renderers) string {
+func (m *Model) View(renderers styles.Renderers, width int) string {
+	if m.rendered != "" && m.renderedWidth == width {
+		return m.rendered
+	}
+
+	var out string
 	switch m.Type {
 	case MessageUserResponse:
-		text, _ := renderers.User.Render(m.Content)
-		return styles.UserResponseStyle.Render(strings.TrimRight(text, "\n"))
+		out = styles.UserResponseStyle.Render(renderMarkdown(renderers.User, m.Content))
 	case MessageAgentResponse:
-		text, _ := renderers.Agent.Render(m.Content)
-		return styles.AgentResponseStyle.Render(strings.TrimRight(text, "\n"))
+		out = styles.AgentResponseStyle.Render(renderMarkdown(renderers.Agent, m.Content))
 	case MessageAgentReasoning:
-		text, _ := renderers.Reasoning.Render(m.Content)
-		return styles.AgentReasoningStyle.Render(strings.TrimRight(text, "\n"))
+		out = styles.AgentReasoningStyle.Render(renderMarkdown(renderers.Reasoning, m.Content))
 	case MessageToolCall:
-		return m.Tool.View()
+		out = m.Tool.View(width)
 	case MessageError:
 		text := fmt.Sprintf("Error: %s", m.Content)
-		return styles.ErrorStyle.Render(text)
+		w := max(width-styles.ErrorStyle.GetHorizontalBorderSize(), 1)
+		out = styles.ErrorStyle.Width(w).Render(text)
 	default:
-		return "loading..."
+		out = lipgloss.NewStyle().Render("loading...")
 	}
+
+	m.rendered = out
+	m.renderedWidth = width
+	return out
+}
+
+func renderMarkdown(r *glamour.TermRenderer, content string) string {
+	if r == nil {
+		return strings.Trim(content, "\n")
+	}
+	rendered, err := r.Render(content)
+	if err != nil {
+		return strings.Trim(content, "\n")
+	}
+	return strings.Trim(rendered, "\n")
 }

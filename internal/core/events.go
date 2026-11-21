@@ -25,6 +25,14 @@ type AgentEventToolCallStart struct{ Call parser.ToolCall }
 
 func (AgentEventToolCallStart) isAgentEvent() {}
 
+type AgentEventToolCallDelta struct {
+	Call       parser.ToolCall
+	Delta      string
+	TokenCount int
+}
+
+func (AgentEventToolCallDelta) isAgentEvent() {}
+
 type AgentEventToolResult struct {
 	Call       parser.ToolCall
 	Result     tools.ToolCallResult

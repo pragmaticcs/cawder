@@ -4,197 +4,112 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"regexp"
 	"strings"
 )
 
-var lineNumPrefixRe = regexp.MustCompile(`^ *\d+\t`)
+type EditFileTool struct{ sb *Sandbox }
 
-func stripLineNumbers(text string) string {
-	lines := strings.Split(text, "\n")
+func NewEditFileTool(sb *Sandbox) *EditFileTool { return &EditFileTool{sb: sb} }
 
-	sawNonEmpty := false
-	for _, ln := range lines {
-		if strings.TrimSpace(ln) == "" {
-			continue
-		}
-
-		sawNonEmpty = true
-
-		if !lineNumPrefixRe.MatchString(ln) {
-			return text
-		}
-	}
-
-	if !sawNonEmpty {
-		return text
-	}
-
-	out := make([]string, len(lines))
-	for i, ln := range lines {
-		out[i] = lineNumPrefixRe.ReplaceAllString(ln, "")
-	}
-
-	return strings.Join(out, "\n")
-}
-
-type EditFileTool struct{}
-
-func NewEditFileTool() *EditFileTool {
-	return &EditFileTool{}
-}
-
-func (t *EditFileTool) Name() string {
-	return "edit_file"
-}
+func (t *EditFileTool) Name() string { return "edit_file" }
 
 func (t *EditFileTool) Description() string {
-	return "Replaces exactly one occurrence of old with new in a file. " +
-		"old must match exactly once. read_file line-number prefixes may be included and are stripped automatically."
+	return "Replace one exact occurrence of old text with new text in a file."
 }
 
 func (t *EditFileTool) Schema() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path": map[string]any{
-				"type":        "string",
-				"description": "Path to the file to edit.",
-			},
-			"old": map[string]any{
-				"type":        "string",
-				"description": "Exact text to replace. It must occur exactly once.",
-			},
-			"new": map[string]any{
-				"type":        "string",
-				"description": "Replacement text.",
-			},
-		},
-		"required":             []string{"path", "old", "new"},
-		"additionalProperties": false,
-	}
+	return schemaObject(map[string]any{
+		"path": schemaProp("string", "File path relative to the working directory."),
+		"old":  schemaProp("string", "Exact text to replace (must match once)."),
+		"new":  schemaProp("string", "Replacement text."),
+	}, "path", "old", "new")
 }
 
 func (t *EditFileTool) Call(ctx context.Context, args json.RawMessage) (ToolCallResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ToolCallResult{
-			Content: "error: operation cancelled",
-			Error:   true,
-		}, nil
-	}
-
 	var input struct {
 		Path string `json:"path"`
 		Old  string `json:"old"`
 		New  string `json:"new"`
 	}
-
-	if err := json.Unmarshal(args, &input); err != nil {
-		return ToolCallResult{
-			Content: "error: invalid arguments: " + err.Error(),
-			Error:   true,
-		}, nil
+	if res, ok := decodeArgs(ctx, args, &input); !ok {
+		return res, nil
 	}
-
 	if input.Path == "" {
-		return ToolCallResult{
-			Content: "error: path is required",
-			Error:   true,
-		}, nil
+		return errResult("path is required")
+	}
+	if input.Old == "" {
+		return errResult("old text is required")
+	}
+	if input.Old == input.New {
+		return errResult("old and new text are identical")
 	}
 
-	data, err := os.ReadFile(input.Path)
+	data, info, err := t.sb.ReadFileStat(input.Path)
 	if err != nil {
-		return ToolCallResult{
-			Content: fmt.Sprintf("error: failed to read %s: %v", input.Path, err),
-			Error:   true,
-		}, nil
+		return errResult("failed to read %s: %v", input.Path, err)
 	}
-
 	src := string(data)
 
-	oldStr := input.Old
-	newStr := input.New
-
+	oldStr, newStr := input.Old, input.New
 	count := strings.Count(src, oldStr)
-
 	if count != 1 {
-		if stripped := stripLineNumbers(oldStr); stripped != oldStr {
-			if strippedCount := strings.Count(src, stripped); strippedCount == 1 {
-				oldStr = stripped
-				newStr = stripLineNumbers(newStr)
-				count = 1
-			}
+		if stripped := stripLineNumbers(oldStr); stripped != oldStr && strings.Count(src, stripped) == 1 {
+			oldStr = stripped
+			newStr = stripLineNumbers(newStr)
+			count = 1
 		}
 	}
-
-	if count != 1 {
-		return ToolCallResult{
-			Content: fmt.Sprintf(
-				"error: old text matched %d times; expected exactly 1",
-				count,
-			),
-			Error: true,
-		}, nil
+	if count == 0 {
+		return errResult("old text not found in %s", input.Path)
 	}
-
-	if err := ctx.Err(); err != nil {
-		return ToolCallResult{
-			Content: "error: operation cancelled",
-			Error:   true,
-		}, nil
+	if count > 1 {
+		return errResult("old text matched %d times in %s; include more context so it matches once", count, input.Path)
+	}
+	if ctx.Err() != nil {
+		return errResult("operation cancelled")
 	}
 
 	updated := strings.Replace(src, oldStr, newStr, 1)
-
-	info, err := os.Stat(input.Path)
-	if err != nil {
-		return ToolCallResult{
-			Content: fmt.Sprintf("error: failed to stat %s: %v", input.Path, err),
-			Error:   true,
-		}, nil
+	if err := t.sb.WriteFileAtomic(input.Path, []byte(updated), info.Mode().Perm()); err != nil {
+		return errResult("failed to write %s: %v", input.Path, err)
 	}
-
-	if err := atomicWriteFile(input.Path, []byte(updated), info.Mode().Perm()); err != nil {
-		return ToolCallResult{
-			Content: fmt.Sprintf("error: failed to write %s: %v", input.Path, err),
-			Error:   true,
-		}, nil
-	}
-
-	return ToolCallResult{
-		Content: fmt.Sprintf("edited %s", input.Path),
-		MainArg: input.Path,
-	}, nil
+	return okResult(input.Path, fmt.Sprintf("edited %s", input.Path))
 }
 
-func atomicWriteFile(path string, data []byte, mode fs.FileMode) error {
-	dir := filepath.Dir(path)
-
-	tmp, err := os.CreateTemp(dir, ".agent-edit-*")
-	if err != nil {
-		return err
+func stripLineNumbers(text string) string {
+	lines := strings.Split(text, "\n")
+	out := make([]string, len(lines))
+	sawNonEmpty := false
+	for i, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			out[i] = ln
+			continue
+		}
+		sawNonEmpty = true
+		stripped, ok := stripLinePrefix(ln)
+		if !ok {
+			return text
+		}
+		out[i] = stripped
 	}
-
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
+	if !sawNonEmpty {
+		return text
 	}
+	return strings.Join(out, "\n")
+}
 
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+func stripLinePrefix(s string) (string, bool) {
+	i := 0
+	for i < len(s) && s[i] == ' ' {
+		i++
 	}
-
-	if err := tmp.Close(); err != nil {
-		return err
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		digits++
 	}
-
-	return os.Rename(tmpName, path)
+	if digits == 0 || i >= len(s) || s[i] != '\t' {
+		return s, false
+	}
+	return s[i+1:], true
 }

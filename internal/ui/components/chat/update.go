@@ -3,10 +3,8 @@ package chat
 import (
 	"strings"
 
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/pragmaticcs/cawder/internal/ui/components/message"
-	"github.com/pragmaticcs/cawder/internal/ui/styles"
 )
 
 type ChatEventUserMessage struct {
@@ -27,8 +25,14 @@ type ChatEventToolCallStart struct {
 	ID   string
 	Name string
 }
+type ChatEventToolCallDelta struct {
+	ID    string
+	Name  string
+	Delta string
+}
 type ChatEventToolCallResult struct {
 	ID      string
+	Name    string
 	Content string
 	MainArg string
 	Error   bool
@@ -40,30 +44,24 @@ type ChatEventLoadSession struct {
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case ChatEventSize:
-		if !m.ready {
-			m.viewport = viewport.New(msg.Width, msg.Height)
-			m.ready = true
-		} else {
-			m.viewport.Width = msg.Width
-			m.viewport.Height = msg.Height
-		}
-		m.renderers = styles.NewRenderers(msg.Width - 4)
-		m.sync()
+		m.SetSize(msg.Width, msg.Height)
 		return m, nil
 
 	case ChatEventUserMessage:
+		m.flushStreaming()
 		m.messages = append(m.messages, message.New(message.MessageUserResponse, msg.Content))
-		m.sync()
+		m.sync(true)
 		return m, nil
 
 	case ChatEventAgentError:
+		m.flushStreaming()
 		m.messages = append(m.messages, message.New(message.MessageError, msg.Error.Error()))
-		m.sync()
+		m.sync(false)
 		return m, nil
 
 	case ChatEventAgentChunk:
 		if m.streaming != nil {
-			if m.streaming.Type == message.MessageAgentReasoning && msg.Type == message.MessageAgentResponse {
+			if m.streaming.Type != msg.Type {
 				m.flushStreaming()
 				newMsg := message.New(msg.Type, msg.Chunk)
 				m.streaming = &newMsg
@@ -74,7 +72,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			newMsg := message.New(msg.Type, msg.Chunk)
 			m.streaming = &newMsg
 		}
-		m.sync()
+		m.sync(false)
 		return m, nil
 
 	case ChatEventToolCallStart:
@@ -82,23 +80,46 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		tc := message.NewToolCall(msg.ID, msg.Name)
 		m.toolIndex[msg.ID] = len(m.messages)
 		m.messages = append(m.messages, tc)
-		m.sync()
+		m.sync(false)
+		return m, nil
+
+	case ChatEventToolCallDelta:
+		idx, ok := m.toolIndex[msg.ID]
+		if !ok || idx >= len(m.messages) {
+			m.flushStreaming()
+			tc := message.NewToolCall(msg.ID, msg.Name)
+			idx = len(m.messages)
+			m.toolIndex[msg.ID] = idx
+			m.messages = append(m.messages, tc)
+		}
+		m.messages[idx].AppendToolDelta(msg.Name, msg.Delta)
+		m.sync(false)
 		return m, nil
 
 	case ChatEventToolCallResult:
-		if idx, ok := m.toolIndex[msg.ID]; ok && idx < len(m.messages) {
-			m.messages[idx].CompleteToolCall(msg.MainArg, msg.Content, msg.Error)
+		idx, ok := m.toolIndex[msg.ID]
+		if !ok || idx >= len(m.messages) {
+			m.flushStreaming()
+			tc := message.NewToolCall(msg.ID, msg.Name)
+			idx = len(m.messages)
+			m.toolIndex[msg.ID] = idx
+			m.messages = append(m.messages, tc)
 		}
-		m.sync()
+		m.messages[idx].CompleteToolCall(msg.Name, msg.MainArg, msg.Content, msg.Error)
+		m.sync(false)
 		return m, nil
 
 	case ChatEventAgentDone:
 		m.flushStreaming()
+		m.sync(false)
 		return m, nil
 
 	case ChatEventLoadSession:
+		m.streaming = nil
+		m.toolIndex = make(map[string]int)
 		m.messages = msg.History
-		m.sync()
+		m.sync(true)
+		return m, nil
 	}
 
 	var cmd tea.Cmd
@@ -114,20 +135,28 @@ func (m *Model) flushStreaming() {
 	m.streaming = nil
 }
 
-func (m *Model) sync() {
+func (m *Model) sync(forceBottom bool) {
 	if !m.ready {
 		return
 	}
+	wasAtBottom := forceBottom || m.viewport.AtBottom()
+
 	var b strings.Builder
-	for i, msg := range m.messages {
+	for i := range m.messages {
 		if i != 0 {
-			b.WriteString("\n")
+			b.WriteByte('\n')
 		}
-		b.WriteString(msg.View(m.renderers))
+		b.WriteString(m.messages[i].View(m.renderers, m.width))
 	}
 	if m.streaming != nil {
-		b.WriteString(m.streaming.View(m.renderers))
+		if len(m.messages) > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(m.streaming.View(m.renderers, m.width))
 	}
+
 	m.viewport.SetContent(b.String())
-	m.viewport.GotoBottom()
+	if wasAtBottom {
+		m.viewport.GotoBottom()
+	}
 }

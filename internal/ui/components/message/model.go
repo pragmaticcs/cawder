@@ -26,8 +26,11 @@ const (
 
 type Model struct {
 	Type    MessageType
-	Content string   // Type == MessageUserResponse or MessageAgentResponse or MessageAgentReasoning
+	Content string   // Type == MessageUserResponse, MessageAgentResponse, MessageAgentReasoning, or MessageError
 	Tool    ToolInfo // Type == MessageToolCall
+
+	rendered      string
+	renderedWidth int
 }
 
 func New(msgType MessageType, content string) Model {
@@ -39,6 +42,7 @@ func New(msgType MessageType, content string) Model {
 
 func (m *Model) StreamToken(token string) {
 	m.Content += token
+	m.rendered = ""
 }
 
 func FromMessages(msgs []memory.Message) []Model {
@@ -55,17 +59,20 @@ func FromMessages(msgs []memory.Message) []Model {
 				models = append(models, New(MessageAgentResponse, m.Content))
 			}
 			for _, tc := range m.ToolCalls {
+				tm := NewToolCall(tc.ID, tc.Name)
+				tm.Tool.MainArg = extractMainArgPreview(tc.Arguments)
 				pending[tc.ID] = len(models)
-				models = append(models, NewToolCall(tc.ID, tc.Name))
+				models = append(models, tm)
 			}
 
 		case memory.RoleTool:
+			isErr := strings.HasPrefix(m.Content, "error:")
 			if idx, ok := pending[m.ToolCallID]; ok {
-				models[idx].CompleteToolCall("", m.Content, false)
+				models[idx].CompleteToolCall("", "", m.Content, isErr)
 				delete(pending, m.ToolCallID)
 			} else {
 				tm := NewToolCall(m.ToolCallID, "")
-				tm.CompleteToolCall("", m.Content, false)
+				tm.CompleteToolCall("", "", m.Content, isErr)
 				models = append(models, tm)
 			}
 
@@ -91,7 +98,9 @@ func FromMessage(m memory.Message) []Model {
 			models = append(models, New(MessageAgentResponse, m.Content))
 		}
 		for _, tc := range m.ToolCalls {
-			models = append(models, NewToolCall(tc.ID, tc.Name))
+			tm := NewToolCall(tc.ID, tc.Name)
+			tm.Tool.MainArg = extractMainArgPreview(tc.Arguments)
+			models = append(models, tm)
 		}
 		return models
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/pragmaticcs/cawder/internal/core/client"
@@ -15,21 +16,51 @@ import (
 )
 
 type AgentLoop struct {
-	client *client.OpenAIClient
-	parser *parser.Parser
-	tools  *tools.Registry
-	memory *memory.ContextManager
-	model  config.AgentModel
+	client  *client.OpenAIClient
+	parser  *parser.Parser
+	tools   *tools.Registry
+	memory  *memory.ContextManager
+	sandbox *tools.Sandbox
+	model   config.AgentModel
+	turnSeq int
+	initErr error
 }
 
 func NewAgentLoop(model config.AgentModel, system string, session *memory.Session) *AgentLoop {
+	loop, err := NewAgentLoopInDir(model, system, session, ".")
+	if err != nil {
+		return &AgentLoop{
+			model:   model,
+			initErr: err,
+		}
+	}
+	return loop
+}
+
+func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.Session, workDir string) (*AgentLoop, error) {
+	sb, err := tools.NewSandbox(workDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if dir := sb.Dir(); dir != "" {
+		if strings.Contains(system, "{{CWD}}") {
+			system = strings.ReplaceAll(system, "{{CWD}}", dir)
+		} else {
+			system = strings.TrimSpace(system) + fmt.Sprintf(
+				"\nCurrent working directory: %s\nAlways use relative paths (e.g. \"file.txt\") for files inside the working directory.",
+				dir,
+			)
+		}
+	}
+
 	registry := tools.NewRegistry()
-	registry.Register(tools.NewListDirTool())
-	registry.Register(tools.NewReadFileTool())
-	registry.Register(tools.NewWriteFileTool())
-	registry.Register(tools.NewEditFileTool())
-	registry.Register(tools.NewExecCommandTool())
-	registry.Register(tools.NewSearchTool())
+	registry.Register(tools.NewListDirTool(sb))
+	registry.Register(tools.NewReadFileTool(sb))
+	registry.Register(tools.NewWriteFileTool(sb))
+	registry.Register(tools.NewEditFileTool(sb))
+	registry.Register(tools.NewExecCommandTool(sb))
+	registry.Register(tools.NewSearchTool(sb))
 
 	mem := memory.NewContextManager(
 		system,
@@ -38,30 +69,79 @@ func NewAgentLoop(model config.AgentModel, system string, session *memory.Sessio
 		registry,
 	)
 	return &AgentLoop{
-		client: client.NewOpenAIClient(model.Url, model.Key),
-		parser: parser.NewParser(parser.DefaultConventions...),
-		tools:  registry,
-		memory: mem,
-		model:  model,
-	}
+		client:  client.NewOpenAIClient(model.Url, model.Key),
+		parser:  parser.NewParser(parser.DefaultConventions...),
+		tools:   registry,
+		memory:  mem,
+		sandbox: sb,
+		model:   model,
+	}, nil
+}
+
+func (a *AgentLoop) Close() error {
+	return a.sandbox.Close()
 }
 
 func (a *AgentLoop) TokenCount() int {
+	if a.memory == nil {
+		return 0
+	}
 	return a.memory.GetTokenCount()
 }
 
 func (a *AgentLoop) SetModel(model config.AgentModel) {
 	a.model = model
 	a.client = client.NewOpenAIClient(model.Url, model.Key)
-	a.memory.MaxTokens = int64(model.Context)
+	if a.memory != nil {
+		a.memory.MaxTokens = int64(model.Context)
+	}
 }
 
 type agentTurn struct {
+	turnSeq      int
 	content      strings.Builder
 	reasoning    strings.Builder
 	toolCalls    []parser.ToolCall
+	uiCallIDs    map[string]string
 	err          string
 	finishReason string
+}
+
+func toolCallKey(tc parser.ToolCall) string {
+	return fmt.Sprintf("%s:%d", tc.Source, tc.Index)
+}
+
+func (t *agentTurn) uiCallID(tc parser.ToolCall) string {
+	if id, ok := t.uiCallIDs[toolCallKey(tc)]; ok && id != "" {
+		return id
+	}
+	return tc.ID
+}
+
+func (t *agentTurn) ensureToolCallID(tc *parser.ToolCall, lockUI bool) {
+	if t.uiCallIDs == nil {
+		t.uiCallIDs = make(map[string]string)
+	}
+	key := toolCallKey(*tc)
+	uiID, hasUI := t.uiCallIDs[key]
+
+	if tc.ID == "" {
+		if hasUI {
+			tc.ID = uiID
+			return
+		}
+		tc.ID = fmt.Sprintf("tool_call_%s_%d_%d", tc.Convention, t.turnSeq, tc.Index)
+		t.uiCallIDs[key] = tc.ID
+		return
+	}
+
+	if !hasUI {
+		t.uiCallIDs[key] = tc.ID
+		return
+	}
+	if lockUI {
+		tc.ID = uiID
+	}
 }
 
 func (t *agentTurn) absorb(ev parser.Event) parser.Event {
@@ -70,10 +150,10 @@ func (t *agentTurn) absorb(ev parser.Event) parser.Event {
 		t.content.WriteString(ev.Text)
 	case parser.ParserEventReasoning:
 		t.reasoning.WriteString(ev.Text)
+	case parser.ParserEventToolCallStart, parser.ParserEventToolCallDelta:
+		t.ensureToolCallID(&ev.ToolCall, true)
 	case parser.ParserEventToolCall:
-		if ev.ToolCall.ID == "" {
-			ev.ToolCall.ID = fmt.Sprintf("tool_call_%s_%d", ev.ToolCall.Convention, ev.ToolCall.Index)
-		}
+		t.ensureToolCallID(&ev.ToolCall, false)
 		t.toolCalls = append(t.toolCalls, ev.ToolCall)
 	case parser.ParserEventToolCallError:
 		t.content.WriteString(ev.Text)
@@ -85,6 +165,9 @@ func (t *agentTurn) absorb(ev parser.Event) parser.Event {
 }
 
 func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, error) {
+	if a.initErr != nil {
+		return nil, a.initErr
+	}
 	if err := a.memory.AddUserMessage(prompt); err != nil {
 		return nil, err
 	}
@@ -94,7 +177,7 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 		defer close(out)
 
 		for {
-			toolCalls, err := a.runOnce(ctx, out)
+			turn, err := a.runOnce(ctx, out)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -102,13 +185,13 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				common.TrySend[AgentEvent](ctx, out, AgentEventError{Error: err})
 				return
 			}
-			if len(toolCalls) == 0 {
+			if len(turn.toolCalls) == 0 {
 				common.TrySend[AgentEvent](ctx, out, AgentEventDone{
 					TokenCount: a.memory.GetTokenCount(),
 				})
 				return
 			}
-			if !a.executeToolCalls(ctx, toolCalls, out) {
+			if !a.executeToolCalls(ctx, turn, out) {
 				return
 			}
 		}
@@ -132,12 +215,13 @@ func toClientSamplingParams(p *config.AgentModelSamplingParams) client.SamplingP
 	}
 }
 
-func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) ([]parser.ToolCall, error) {
+func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTurn, error) {
 	a.parser.Reset()
+	a.turnSeq++
 
 	messages, err := a.memory.Context()
 	if err != nil {
-		return nil, err
+		return agentTurn{}, err
 	}
 
 	responseCh := a.client.Invoke(
@@ -148,7 +232,7 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) ([]parse
 		toClientSamplingParams(a.model.Params),
 	)
 
-	turn := agentTurn{}
+	turn := agentTurn{turnSeq: a.turnSeq}
 	emit := func(ev parser.Event) bool {
 		ev = turn.absorb(ev)
 		if ev.Type == parser.ParserEventDone {
@@ -160,45 +244,57 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) ([]parse
 		return true
 	}
 
+	persistPartialOnError := func() {
+		if turn.content.Len() > 0 {
+			_ = a.memory.AddAgentMessage(turn.content.String(), nil)
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return agentTurn{}, ctx.Err()
 		case response, ok := <-responseCh:
 			if !ok {
 				for _, ev := range a.parser.Finalize() {
 					if !emit(ev) {
-						return nil, ctx.Err()
+						return agentTurn{}, ctx.Err()
 					}
 				}
 				if turn.finishReason == "length" && len(turn.toolCalls) > 0 {
-					return nil, fmt.Errorf("model response truncated (finish_reason: length); tool call arguments are incomplete")
+					persistPartialOnError()
+					return agentTurn{}, fmt.Errorf("model response truncated (finish_reason: length); tool call arguments are incomplete")
+				}
+				if turn.finishReason == "length" && turn.content.Len() == 0 && len(turn.toolCalls) == 0 {
+					return agentTurn{}, fmt.Errorf("model response truncated (finish_reason: length) before producing output")
 				}
 				if turn.err != "" {
-					return nil, fmt.Errorf("tool call error: %s", turn.err)
+					persistPartialOnError()
+					return agentTurn{}, fmt.Errorf("tool call error: %s", turn.err)
 				}
 				if err := a.memory.AddAgentMessage(turn.content.String(), toMemoryToolCalls(turn.toolCalls)); err != nil {
-					return nil, err
+					return agentTurn{}, err
 				}
-				return turn.toolCalls, nil
+				return turn, nil
 			}
 			if response.Usage != nil {
 				a.memory.UpdateUsage(*response.Usage)
 			}
 			if response.Error != nil {
-				return nil, response.Error
+				persistPartialOnError()
+				return agentTurn{}, response.Error
 			}
 			for _, ev := range a.parser.Feed(response.Content) {
 				if !emit(ev) {
-					return nil, ctx.Err()
+					return agentTurn{}, ctx.Err()
 				}
 			}
 		}
 	}
 }
 
-func (a *AgentLoop) executeToolCalls(ctx context.Context, calls []parser.ToolCall, out chan<- AgentEvent) bool {
-	for _, tc := range calls {
+func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out chan<- AgentEvent) bool {
+	for _, tc := range turn.toolCalls {
 		select {
 		case <-ctx.Done():
 			return false
@@ -213,8 +309,11 @@ func (a *AgentLoop) executeToolCalls(ctx context.Context, calls []parser.ToolCal
 			}
 		}
 
+		uiCall := tc
+		uiCall.ID = turn.uiCallID(tc)
+
 		if !common.TrySend(ctx, out, AgentEvent(AgentEventToolResult{
-			Call:       tc,
+			Call:       uiCall,
 			Result:     result,
 			TokenCount: a.memory.EstimateString(result.Content),
 		})) {
@@ -237,9 +336,77 @@ func (a *AgentLoop) callTool(ctx context.Context, tc parser.ToolCall) (tools.Too
 	rawArgs := strings.TrimSpace(tc.Arguments)
 	if rawArgs == "" {
 		rawArgs = "{}"
+	} else if !json.Valid([]byte(rawArgs)) {
+		if repaired := parser.RepairJSONControlChars(rawArgs); json.Valid([]byte(repaired)) {
+			rawArgs = repaired
+		}
 	}
+	rawArgs = coerceArgsForSchema(rawArgs, t.Schema())
 
 	return t.Call(ctx, json.RawMessage(rawArgs))
+}
+
+func coerceArgsForSchema(rawArgs string, schema map[string]any) string {
+	if schema == nil {
+		return rawArgs
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return rawArgs
+	}
+
+	dec := json.NewDecoder(strings.NewReader(rawArgs))
+	dec.UseNumber()
+	var argsMap map[string]any
+	if err := dec.Decode(&argsMap); err != nil || argsMap == nil {
+		return rawArgs
+	}
+
+	changed := false
+	for k, v := range argsMap {
+		propSchema, ok := props[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := propSchema["type"].(string)
+		s, isStr := v.(string)
+		if !isStr {
+			continue
+		}
+		switch typ {
+		case "integer":
+			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+				argsMap[k] = n
+				changed = true
+			}
+		case "number":
+			if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+				argsMap[k] = f
+				changed = true
+			}
+		case "boolean":
+			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
+				argsMap[k] = b
+				changed = true
+			}
+		case "object", "array":
+			subDec := json.NewDecoder(strings.NewReader(s))
+			subDec.UseNumber()
+			var sub any
+			if subDec.Decode(&sub) == nil {
+				argsMap[k] = sub
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return rawArgs
+	}
+	b, err := json.Marshal(argsMap)
+	if err != nil {
+		return rawArgs
+	}
+	return string(b)
 }
 
 func toMemoryToolCalls(calls []parser.ToolCall) []memory.ToolCall {
@@ -271,6 +438,20 @@ func (a *AgentLoop) toAgentEvent(ev parser.Event) AgentEvent {
 		}
 	case parser.ParserEventToolCallStart:
 		return AgentEventToolCallStart{Call: ev.ToolCall}
+	case parser.ParserEventToolCallDelta:
+		return AgentEventToolCallDelta{
+			Call:       ev.ToolCall,
+			Delta:      ev.ToolCall.Arguments,
+			TokenCount: a.memory.EstimateString(ev.ToolCall.Arguments),
+		}
+	case parser.ParserEventToolCallError:
+		if ev.Text != "" {
+			return AgentEventResponseChunk{
+				Chunk:      ev.Text,
+				TokenCount: a.memory.EstimateString(ev.Text),
+			}
+		}
+		return nil
 	default:
 		return nil
 	}

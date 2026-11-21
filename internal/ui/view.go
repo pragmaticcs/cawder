@@ -2,13 +2,40 @@ package ui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/pragmaticcs/cawder/internal/ui/keys"
 	"github.com/pragmaticcs/cawder/internal/ui/styles"
 )
+
+func (m Model) View() string {
+	if m.width <= 0 || m.height <= 0 {
+		return ""
+	}
+	innerW, _ := m.innerSize()
+
+	var content string
+	switch m.mode {
+	case TUIModeChat:
+		content = lipgloss.JoinVertical(
+			lipgloss.Left,
+			m.headerView(innerW),
+			m.chat.View(),
+			m.inputView(innerW),
+			m.footerView(innerW),
+		)
+	case TUIModeModelSelect:
+		content = m.modelPicker.View()
+	case TUIModeSessionSelect:
+		content = m.sessionPicker.View()
+	}
+
+	return styles.AppStyle.Render(content)
+}
 
 func getGreeting() string {
 	hour := time.Now().Hour()
@@ -23,32 +50,48 @@ func getGreeting() string {
 	}
 }
 
-func (m Model) View() string {
-	header := styles.HeaderStyle.Render(fmt.Sprintf("Cawder says '%s'", getGreeting()))
-	chat := m.chat.View()
+func (m Model) headerView(innerW int) string {
+	badge := styles.HeaderStyle.MarginBottom(0).Render(
+		fmt.Sprintf("Cawder says '%s'", getGreeting()),
+	)
 
-	inputWidth := max(m.width-4, 0)
-	input := styles.InputStyle.Width(inputWidth).Render(m.input.View())
-
-	switch m.mode {
-	case TUIModeChat:
-		return lipgloss.JoinVertical(
-			lipgloss.Left,
-			header,
-			chat,
-			input,
-			m.footerView(),
-		)
-	case TUIModeModelSelect:
-		return m.modelPicker.View()
-	case TUIModeSessionSelect:
-		return m.sessionPicker.View()
+	topRow := badge
+	if path := shortenHome(m.cwd); path != "" {
+		avail := innerW - lipgloss.Width(badge) - 2
+		if avail >= 4 {
+			right := styleHeaderPath(truncateLeftRunes(path, avail))
+			gap := max(innerW-lipgloss.Width(badge)-lipgloss.Width(right), 2)
+			topRow = badge + strings.Repeat(" ", gap) + right
+		}
 	}
-	return ""
+
+	rule := lipgloss.NewStyle().
+		Foreground(styles.ColorMuted).
+		Faint(true).
+		MarginBottom(1).
+		Render(strings.Repeat("─", max(innerW, 1)))
+
+	return lipgloss.JoinVertical(lipgloss.Left, topRow, rule)
 }
 
-func (m Model) footerView() string {
-	helpView := help.New().View(keys.Keys)
+func styleHeaderPath(path string) string {
+	parentStyle := lipgloss.NewStyle().Foreground(styles.ColorMuted)
+	leafStyle := lipgloss.NewStyle().Foreground(styles.ColorTool).Bold(true)
+
+	parent, leaf := filepath.Split(path)
+	if leaf == "" {
+		return parentStyle.Render(parent)
+	}
+	return parentStyle.Render(parent) + leafStyle.Render(leaf)
+}
+
+func (m Model) inputView(innerW int) string {
+	boxW := max(innerW-styles.InputStyle.GetHorizontalBorderSize(), 0)
+	return styles.InputStyle.Width(boxW).Render(m.input.View())
+}
+
+func (m Model) footerView(innerW int) string {
+	helpView := m.help.View(keys.Keys)
 
 	limit := m.selectedModel.Context
 	limitStr := formatContextLimit(limit)
@@ -61,19 +104,48 @@ func (m Model) footerView() string {
 	statusContext := fmt.Sprintf("ctx: %d/%s (%.0f%%)", m.tokenCount, limitStr, pct)
 	statusText := fmt.Sprintf("%s  •  %s", statusModel, statusContext)
 
-	var statusRight string
+	var statusLine string
 	if m.responding {
 		timeStr := fmt.Sprintf("%.1fs", m.elapsed.Seconds())
 		statusText = fmt.Sprintf("generating... (%s)  •  %s", timeStr, statusText)
-		styledText := styles.StatusStyle.Render(statusText)
-		statusRight = m.spinner.View() + " " + styledText
+		spinnerView := m.spinner.View() + " "
+		statusText = truncateRunes(statusText, max(innerW-lipgloss.Width(spinnerView), 1))
+		statusLine = spinnerView + styles.StatusStyle.Render(statusText)
 	} else {
-		statusRight = styles.StatusStyle.Render(statusText)
+		statusText = truncateRunes(statusText, max(innerW, 1))
+		statusLine = styles.StatusStyle.Render(statusText)
 	}
 
-	footer := lipgloss.JoinVertical(lipgloss.Left, statusRight, helpView)
-
+	footer := lipgloss.JoinVertical(lipgloss.Left, statusLine, helpView)
 	return styles.FooterStyle.Render(footer)
+}
+
+func truncateRunes(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxCols {
+		return s
+	}
+	if maxCols == 1 {
+		return "…"
+	}
+	return string(r[:maxCols-1]) + "…"
+}
+
+func truncateLeftRunes(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxCols {
+		return s
+	}
+	if maxCols == 1 {
+		return "…"
+	}
+	return "…" + string(r[len(r)-(maxCols-1):])
 }
 
 func formatContextLimit(limit int) string {
@@ -84,4 +156,21 @@ func formatContextLimit(limit int) string {
 		return fmt.Sprintf("%.1fk", float64(limit)/1000.0)
 	}
 	return fmt.Sprintf("%d", limit)
+}
+
+func shortenHome(path string) string {
+	if path == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if path == home {
+		return "~"
+	}
+	if rest, ok := strings.CutPrefix(path, home+string(filepath.Separator)); ok {
+		return "~" + string(filepath.Separator) + rest
+	}
+	return path
 }

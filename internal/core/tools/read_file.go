@@ -2,11 +2,12 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -14,42 +15,22 @@ const (
 	maxReadFileLineBytes = 10 * 1024 * 1024
 )
 
-type ReadFileTool struct{}
+type ReadFileTool struct{ sb *Sandbox }
 
-func NewReadFileTool() *ReadFileTool {
-	return &ReadFileTool{}
-}
+func NewReadFileTool(sb *Sandbox) *ReadFileTool { return &ReadFileTool{sb: sb} }
 
-func (t *ReadFileTool) Name() string {
-	return "read_file"
-}
+func (t *ReadFileTool) Name() string { return "read_file" }
 
 func (t *ReadFileTool) Description() string {
-	return "Reads up to " + string(defaultReadFileLines) + " lines from a text file with 1-based line numbers. " +
-		"Use offset to start at a specific line and limit to control how many lines are returned. " +
-		"Use another read_file call to page through the file."
+	return "Read lines from a file with 1-based line numbers."
 }
 
 func (t *ReadFileTool) Schema() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path": map[string]any{
-				"type":        "string",
-				"description": "Path to the file to read.",
-			},
-			"offset": map[string]any{
-				"type":        "integer",
-				"description": "1-based line number to start from. Defaults to 1.",
-			},
-			"limit": map[string]any{
-				"type":        "integer",
-				"description": fmt.Sprintf("Maximum number of lines to return. Defaults to %d and must be greater than 0.", defaultReadFileLines),
-			},
-		},
-		"required":             []string{"path"},
-		"additionalProperties": false,
-	}
+	return schemaObject(map[string]any{
+		"path":   schemaProp("string", "File path relative to the working directory."),
+		"offset": schemaProp("integer", "1-based start line. Defaults to 1."),
+		"limit":  schemaProp("integer", fmt.Sprintf("Max lines to return. Defaults to %d.", defaultReadFileLines)),
+	}, "path")
 }
 
 func (t *ReadFileTool) Call(ctx context.Context, args json.RawMessage) (ToolCallResult, error) {
@@ -58,43 +39,25 @@ func (t *ReadFileTool) Call(ctx context.Context, args json.RawMessage) (ToolCall
 		Offset int    `json:"offset"`
 		Limit  *int   `json:"limit"`
 	}
-
-	if err := json.Unmarshal(args, &input); err != nil {
-		return ToolCallResult{
-			Content: "error: invalid arguments: " + err.Error(),
-			Error:   true,
-		}, nil
+	if res, ok := decodeArgs(ctx, args, &input); !ok {
+		return res, nil
 	}
-
 	if input.Path == "" {
-		return ToolCallResult{
-			Content: "error: path is required",
-			Error:   true,
-		}, nil
+		return errResult("path is required")
 	}
 
-	offset := input.Offset
-	if offset <= 0 {
-		offset = 1
-	}
-
+	offset := max(1, input.Offset)
 	limit := defaultReadFileLines
 	if input.Limit != nil {
 		if *input.Limit <= 0 {
-			return ToolCallResult{
-				Content: "error: limit must be greater than 0",
-				Error:   true,
-			}, nil
+			return errResult("limit must be greater than 0")
 		}
 		limit = *input.Limit
 	}
 
-	f, err := os.Open(input.Path)
+	f, err := t.sb.Open(input.Path)
 	if err != nil {
-		return ToolCallResult{
-			Content: fmt.Sprintf("error: failed to open %s: %v", input.Path, err),
-			Error:   true,
-		}, nil
+		return errResult("failed to open %s: %v", input.Path, err)
 	}
 	defer f.Close()
 
@@ -102,79 +65,57 @@ func (t *ReadFileTool) Call(ctx context.Context, args json.RawMessage) (ToolCall
 	scanner.Buffer(make([]byte, 64*1024), maxReadFileLineBytes)
 
 	var b strings.Builder
-
-	lineNo := 0
-	linesReturned := 0
+	lineNo, linesReturned := 0, 0
 	more := false
 
 	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
-			return ToolCallResult{
-				Content: "error: read cancelled",
-				Error:   true,
-			}, nil
+		if ctx.Err() != nil {
+			return errResult("operation cancelled")
+		}
+		raw := scanner.Bytes()
+		if bytes.IndexByte(raw, 0) >= 0 {
+			return errResult("%s appears to be a binary file", input.Path)
 		}
 
 		lineNo++
-
 		if lineNo < offset {
 			continue
 		}
-
 		if linesReturned >= limit {
 			more = true
 			break
 		}
 
-		fmt.Fprintf(&b, "%6d\t%s\n", lineNo, scanner.Text())
+		entry := fmt.Sprintf("%6d\t%s\n", lineNo, raw)
+		if b.Len()+len(entry) > maxToolOutputBytes {
+			if linesReturned == 0 {
+				n := min(len(raw), max(0, maxToolOutputBytes-16))
+				for n > 0 && !utf8.RuneStart(raw[n]) {
+					n--
+				}
+				fmt.Fprintf(&b, "%6d\t%s...\n", lineNo, raw[:n])
+				linesReturned++
+			}
+			more = true
+			break
+		}
+		b.WriteString(entry)
 		linesReturned++
 	}
-
 	if err := scanner.Err(); err != nil {
-		return ToolCallResult{
-			Content: fmt.Sprintf("error: failed to read %s: %v", input.Path, err),
-			Error:   true,
-		}, nil
+		return errResult("failed to read %s: %v", input.Path, err)
 	}
-
 	if lineNo == 0 {
-		return ToolCallResult{
-			Content: fmt.Sprintf("[%s: empty file]", input.Path),
-			MainArg: input.Path,
-		}, nil
+		return okResult(input.Path, fmt.Sprintf("[%s: empty file]", input.Path))
 	}
-
 	if linesReturned == 0 && offset > lineNo {
-		return ToolCallResult{
-			Content: fmt.Sprintf(
-				"error: %s has %d lines; offset %d is past the end of the file",
-				input.Path,
-				lineNo,
-				offset,
-			),
-			Error: true,
-		}, nil
+		return errResult("%s has %d lines; offset %d is past end of file", input.Path, lineNo, offset)
 	}
 
-	end := offset + linesReturned - 1
-
-	var header strings.Builder
-	fmt.Fprintf(
-		&header,
-		"[%s: lines %d-%d",
-		input.Path,
-		offset,
-		end,
-	)
-
+	suffix := ""
 	if more {
-		header.WriteString("; more lines follow")
+		suffix = "; more lines follow"
 	}
-
-	header.WriteString("]\n")
-
-	return ToolCallResult{
-		Content: header.String() + b.String(),
-		MainArg: input.Path,
-	}, nil
+	header := fmt.Sprintf("[%s: lines %d-%d%s]\n", input.Path, offset, offset+linesReturned-1, suffix)
+	return okResult(input.Path, header+b.String())
 }

@@ -9,6 +9,7 @@ const (
 	ParserEventToolCall
 	ParserEventToolCallError
 	ParserEventDone
+	ParserEventToolCallDelta
 )
 
 type ToolCallSource string

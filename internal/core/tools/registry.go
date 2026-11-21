@@ -1,21 +1,22 @@
 package tools
 
-import (
-	"github.com/openai/openai-go"
-)
+import "github.com/openai/openai-go"
 
 type Registry struct {
 	tools map[string]Tool
+	order []string
 }
 
 func NewRegistry() *Registry {
-	return &Registry{
-		tools: make(map[string]Tool),
-	}
+	return &Registry{tools: make(map[string]Tool)}
 }
 
 func (r *Registry) Register(t Tool) {
-	r.tools[t.Name()] = t
+	name := t.Name()
+	if _, exists := r.tools[name]; !exists {
+		r.order = append(r.order, name)
+	}
+	r.tools[name] = t
 }
 
 func (r *Registry) Get(name string) (Tool, bool) {
@@ -24,9 +25,9 @@ func (r *Registry) Get(name string) (Tool, bool) {
 }
 
 func (r *Registry) ToOpenAI() []openai.ChatCompletionToolParam {
-	out := make([]openai.ChatCompletionToolParam, 0, len(r.tools))
-
-	for _, t := range r.tools {
+	out := make([]openai.ChatCompletionToolParam, 0, len(r.order))
+	for _, name := range r.order {
+		t := r.tools[name]
 		out = append(out, openai.ChatCompletionToolParam{
 			Function: openai.FunctionDefinitionParam{
 				Name:        t.Name(),
@@ -35,6 +36,5 @@ func (r *Registry) ToOpenAI() []openai.ChatCompletionToolParam {
 			},
 		})
 	}
-
 	return out
 }

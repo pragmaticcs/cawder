@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -32,19 +33,22 @@ type ContextManager struct {
 	Session *Session
 	tools   *tools.Registry
 
-	// Tokens
-	MaxTokens           int64 // Context window
-	lastPromptCharCount int64 // Char count of the previous context given to the model
+	MaxTokens           int64
+	lastPromptCharCount int64
 	reservedTokenCount  int64
 	estimator           *TokenEstimator
 }
 
 func NewContextManager(system string, maxTokens int, session *Session, tools *tools.Registry) *ContextManager {
-	history := loadTurns(session.history)
+	var msgs []Message
+	if session != nil {
+		msgs = session.history
+	}
 	return &ContextManager{
-		History:            history,
+		History:            loadTurns(msgs),
 		System:             Message{Role: RoleSystem, Content: system},
 		Session:            session,
+		tools:              tools,
 		MaxTokens:          int64(maxTokens),
 		estimator:          NewTokenEstimator(),
 		reservedTokenCount: ReservedBuffer,
@@ -61,6 +65,8 @@ func loadTurns(messages []Message) []Turn {
 				turns = append(turns, currTurn)
 			}
 			currTurn, started = NewTurn(), true
+		} else if !started {
+			currTurn, started = NewTurn(), true
 		}
 		currTurn.Append(msg)
 	}
@@ -71,7 +77,7 @@ func loadTurns(messages []Message) []Turn {
 }
 
 func (m *ContextManager) add(msg Message) error {
-	if msg.Role == RoleUser {
+	if msg.Role == RoleUser || len(m.History) == 0 {
 		m.History = append(m.History, NewTurn(msg))
 	} else {
 		m.History[len(m.History)-1].Append(msg)
@@ -113,13 +119,28 @@ func (m *ContextManager) UpdateUsage(usage openai.CompletionUsage) {
 	}
 }
 
+func (m *ContextManager) toolSchemaCharCount() int {
+	if m.tools == nil {
+		return 0
+	}
+	defs := m.tools.ToOpenAI()
+	if len(defs) == 0 {
+		return 0
+	}
+	b, err := json.Marshal(defs)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
 func (m *ContextManager) Context() ([]openai.ChatCompletionMessageParamUnion, error) {
 	ctx, err := m.assembleContext()
 	if err != nil {
 		return nil, err
 	}
 
-	charCount := 0
+	charCount := m.toolSchemaCharCount()
 	out := make([]openai.ChatCompletionMessageParamUnion, 0, len(ctx))
 	for _, msg := range ctx {
 		charCount += msg.CharCount()
@@ -135,11 +156,12 @@ func (m *ContextManager) Context() ([]openai.ChatCompletionMessageParamUnion, er
 }
 
 func (m *ContextManager) assembleContext() ([]Message, error) {
-	// gather ids of messages
 	var ids []int
-	used := m.estimator.EstimateMessage(m.System)
-	msgCount := 1 // account for system message
-	budget := m.MaxTokens - m.reservedTokenCount
+	used := m.estimator.EstimateMessage(m.System) + m.estimator.Estimate(m.toolSchemaCharCount())
+	msgCount := 1
+	reserved := min(m.reservedTokenCount, max(m.MaxTokens/4, 0))
+	budget := m.MaxTokens - reserved
+
 	for i, turn := range slices.Backward(m.History) {
 		tokenCount := m.estimator.EstimateTurn(turn)
 		if used+tokenCount > int(budget) {
@@ -150,6 +172,15 @@ func (m *ContextManager) assembleContext() ([]Message, error) {
 		used += tokenCount
 	}
 
+	if len(ids) == 0 && len(m.History) > 0 {
+		lastIdx := len(m.History) - 1
+		lastTurn := m.History[lastIdx]
+		if used+m.estimator.EstimateTurn(lastTurn) <= int(m.MaxTokens) {
+			ids = append(ids, lastIdx)
+			msgCount += len(lastTurn.Messages)
+		}
+	}
+
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("context too small for prompt")
 	}
@@ -158,20 +189,59 @@ func (m *ContextManager) assembleContext() ([]Message, error) {
 	ctx = append(ctx, m.System)
 	for _, id := range slices.Backward(ids) {
 		turn := m.History[id]
-		for _, msg := range turn.Messages {
-			ctx = append(ctx, msg)
+		ctx = append(ctx, turn.Messages...)
+	}
+	return sanitizeToolMessages(ctx), nil
+}
+
+func sanitizeToolMessages(msgs []Message) []Message {
+	out := make([]Message, 0, len(msgs))
+	var pending []string
+	answered := make(map[string]bool)
+
+	flushPending := func() {
+		for _, id := range pending {
+			if !answered[id] {
+				out = append(out, Message{
+					Role:       RoleTool,
+					ToolCallID: id,
+					Content:    "error: tool call interrupted before completion",
+				})
+			}
+		}
+		pending = pending[:0]
+		clear(answered)
+	}
+
+	for _, msg := range msgs {
+		if msg.Role == RoleTool {
+			if len(pending) == 0 {
+				continue
+			}
+			answered[msg.ToolCallID] = true
+			out = append(out, msg)
+			continue
+		}
+
+		flushPending()
+		out = append(out, msg)
+		if msg.Role == RoleAssistant && len(msg.ToolCalls) > 0 {
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" {
+					pending = append(pending, tc.ID)
+				}
+			}
 		}
 	}
-	return ctx, nil
+	flushPending()
+	return out
 }
 
 func (m *ContextManager) GetTokenCount() int {
-	total := 0
+	total := m.estimator.EstimateMessage(m.System) + m.estimator.Estimate(m.toolSchemaCharCount())
 	for _, turn := range m.History {
 		total += m.estimator.EstimateTurn(turn)
 	}
-	total += m.estimator.EstimateMessage(m.System)
-	// TODO: count tool schema tokens and add to total
 	return total
 }
 

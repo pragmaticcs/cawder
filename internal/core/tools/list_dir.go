@@ -3,58 +3,35 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"os"
+	"fmt"
 	"sort"
 	"strings"
 )
 
-type ListDirTool struct{}
+const maxListDirEntries = 500
 
-func NewListDirTool() *ListDirTool {
-	return &ListDirTool{}
-}
+type ListDirTool struct{ sb *Sandbox }
 
-func (t *ListDirTool) Name() string {
-	return "list_dir"
-}
+func NewListDirTool(sb *Sandbox) *ListDirTool { return &ListDirTool{sb: sb} }
+
+func (t *ListDirTool) Name() string { return "list_dir" }
 
 func (t *ListDirTool) Description() string {
-	return "Lists the entries of a directory sorted by name. Directories have a trailing '/'. " +
-		"Defaults to the current directory."
+	return "List directory entries sorted by name. Directories end with '/'."
 }
 
 func (t *ListDirTool) Schema() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path": map[string]any{
-				"type":        "string",
-				"description": "Directory to list. Defaults to the current directory.",
-			},
-		},
-		"additionalProperties": false,
-	}
+	return schemaObject(map[string]any{
+		"path": schemaProp("string", "Directory path relative to the working directory. Defaults to '.'."),
+	})
 }
 
 func (t *ListDirTool) Call(ctx context.Context, args json.RawMessage) (ToolCallResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ToolCallResult{
-			Content: "error: operation cancelled",
-			Error:   true,
-		}, nil
-	}
-
 	var input struct {
 		Path string `json:"path"`
 	}
-
-	if len(args) > 0 {
-		if err := json.Unmarshal(args, &input); err != nil {
-			return ToolCallResult{
-				Content: "error: invalid arguments: " + err.Error(),
-				Error:   true,
-			}, nil
-		}
+	if res, ok := decodeArgs(ctx, args, &input); !ok {
+		return res, nil
 	}
 
 	path := input.Path
@@ -62,26 +39,15 @@ func (t *ListDirTool) Call(ctx context.Context, args json.RawMessage) (ToolCallR
 		path = "."
 	}
 
-	entries, err := os.ReadDir(path)
+	entries, err := t.sb.ReadDir(path)
 	if err != nil {
-		return ToolCallResult{
-			Content: "error: failed to list " + path + ": " + err.Error(),
-			Error:   true,
-		}, nil
+		return errResult("failed to list %s: %v", path, err)
 	}
-
-	if err := ctx.Err(); err != nil {
-		return ToolCallResult{
-			Content: "error: operation cancelled",
-			Error:   true,
-		}, nil
+	if ctx.Err() != nil {
+		return errResult("operation cancelled")
 	}
-
 	if len(entries) == 0 {
-		return ToolCallResult{
-			Content: "[" + path + ": empty directory]",
-			MainArg: path,
-		}, nil
+		return okResult(path, fmt.Sprintf("[%s: empty directory]", path))
 	}
 
 	names := make([]string, 0, len(entries))
@@ -92,11 +58,11 @@ func (t *ListDirTool) Call(ctx context.Context, args json.RawMessage) (ToolCallR
 		}
 		names = append(names, name)
 	}
-
 	sort.Strings(names)
 
-	return ToolCallResult{
-		Content: strings.Join(names, "\n"),
-		MainArg: path,
-	}, nil
+	if len(names) > maxListDirEntries {
+		omitted := len(names) - maxListDirEntries
+		names = append(names[:maxListDirEntries], fmt.Sprintf("[... %d more entries]", omitted))
+	}
+	return okResult(path, strings.Join(names, "\n"))
 }

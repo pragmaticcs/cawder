@@ -36,19 +36,19 @@ type (
 
 func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
-		Selected: "",
+		Selected: "local",
 		Models: map[string]AgentModel{
 			"local": {
 				Name:    "MODEL_NAME",
 				Url:     "http://127.0.0.1:8080/v1",
-				Key:     "",
-				Context: 32000,
+				Key:     "API_KEY",
+				Context: 65536,
 				Params: &AgentModelSamplingParams{
 					Temperature:       new(0.6),
 					TopP:              new(0.95),
-					TopK:              new(40),
-					MinP:              new(0.05),
-					RepetitionPenalty: new(1.1),
+					TopK:              new(20),
+					MinP:              new(0.0),
+					RepetitionPenalty: new(1.0),
 					PresencePenalty:   new(0.0),
 					FrequencyPenalty:  new(0.0),
 				},
