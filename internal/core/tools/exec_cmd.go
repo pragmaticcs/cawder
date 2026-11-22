@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -17,37 +18,110 @@ const (
 	maxExecTimeout     = 10 * time.Minute
 )
 
+// limitedBuffer captures a 20% head and 80% circular tail up to maxToolOutputBytes
+// so both initial context and trailing compiler/test failure summaries survive.
 type limitedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	truncated bool
+	mu           sync.Mutex
+	head         bytes.Buffer
+	tail         []byte
+	tailPos      int
+	tailFull     bool
+	totalWritten int
 }
 
 func (w *limitedBuffer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	room := maxToolOutputBytes - w.buf.Len()
-	if room <= 0 {
-		w.truncated = true
+	headCap := maxToolOutputBytes / 5
+	tailCap := maxToolOutputBytes - headCap
+
+	w.totalWritten += len(p)
+	rest := p
+
+	if room := headCap - w.head.Len(); room > 0 {
+		take := min(room, len(rest))
+		_, _ = w.head.Write(rest[:take])
+		rest = rest[take:]
+	}
+	if len(rest) == 0 || tailCap <= 0 {
 		return len(p), nil
 	}
-	if len(p) > room {
-		_, _ = w.buf.Write(p[:room])
-		w.truncated = true
+
+	if w.tail == nil {
+		w.tail = make([]byte, tailCap)
+	}
+	if len(rest) >= tailCap {
+		copy(w.tail, rest[len(rest)-tailCap:])
+		w.tailPos = 0
+		w.tailFull = true
 		return len(p), nil
 	}
-	_, _ = w.buf.Write(p)
+
+	first := min(len(rest), tailCap-w.tailPos)
+	copy(w.tail[w.tailPos:], rest[:first])
+	if first < len(rest) {
+		copy(w.tail[0:], rest[first:])
+	}
+	w.tailPos = (w.tailPos + len(rest)) % tailCap
+	if w.tailPos == 0 || first < len(rest) {
+		w.tailFull = true
+	}
 	return len(p), nil
 }
 
-func (w *limitedBuffer) Snapshot() ([]byte, bool) {
+func (w *limitedBuffer) Snapshot() ([]byte, int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	data := make([]byte, w.buf.Len())
-	copy(data, w.buf.Bytes())
-	return data, w.truncated
+	head := w.head.Bytes()
+	var tail []byte
+	if w.tailFull {
+		tail = make([]byte, len(w.tail))
+		n := copy(tail, w.tail[w.tailPos:])
+		copy(tail[n:], w.tail[:w.tailPos])
+	} else if w.tailPos > 0 {
+		tail = w.tail[:w.tailPos]
+	}
+
+	omitted := w.totalWritten - len(head) - len(tail)
+	if omitted <= 0 {
+		out := make([]byte, len(head)+len(tail))
+		copy(out, head)
+		copy(out[len(head):], tail)
+		return out, 0
+	}
+
+	headTrimmed := trimIncompleteTrailingUTF8(head)
+	tailTrimmed := trimIncompleteLeadingUTF8(tail)
+	omitted += (len(head) - len(headTrimmed)) + (len(tail) - len(tailTrimmed))
+
+	marker := fmt.Sprintf("\n[... omitted %d bytes ...]\n", omitted)
+	out := make([]byte, 0, len(headTrimmed)+len(marker)+len(tailTrimmed))
+	out = append(out, headTrimmed...)
+	out = append(out, marker...)
+	out = append(out, tailTrimmed...)
+	return out, omitted
+}
+
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	for i := len(b) - 1; i >= max(0, len(b)-utf8.UTFMax); i-- {
+		if utf8.RuneStart(b[i]) {
+			r, size := utf8.DecodeRune(b[i:])
+			if r == utf8.RuneError && size == 1 && i+utf8.UTFMax > len(b) {
+				return b[:i]
+			}
+			break
+		}
+	}
+	return b
+}
+
+func trimIncompleteLeadingUTF8(b []byte) []byte {
+	for len(b) > 0 && !utf8.RuneStart(b[0]) {
+		b = b[1:]
+	}
+	return b
 }
 
 type ExecCommandTool struct{ sb *Sandbox }
@@ -103,12 +177,9 @@ func (t *ExecCommandTool) Call(ctx context.Context, args json.RawMessage) (ToolC
 	runErr := cmd.Run()
 	elapsed := time.Since(start).Round(time.Millisecond)
 
-	rawOut, wasTruncated := out.Snapshot()
+	rawOut, _ := out.Snapshot()
 	var b strings.Builder
 	b.Write(rawOut)
-	if wasTruncated {
-		fmt.Fprintf(&b, "\n[output truncated to %d bytes]", maxToolOutputBytes)
-	}
 
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		fmt.Fprintf(&b, "\n[timed out after %s and was killed]", timeout)

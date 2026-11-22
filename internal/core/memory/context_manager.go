@@ -4,86 +4,111 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/openai/openai-go"
 	"github.com/pragmaticcs/cawder/internal/core/tools"
 )
 
-const ReservedBuffer int64 = 8096
+const (
+	ReservedBuffer     int64   = 8192
+	highWatermarkRatio float64 = 0.85
+	lowWatermarkRatio  float64 = 0.60
+	keepRecentRatio    float64 = 0.25
+	keepRawExchanges   int     = 3
+	minMaskOutputBytes int     = 256
+)
 
-type Turn struct {
-	Messages []Message
+const compactionSystemPrompt = "You are summarizing an ongoing coding agent conversation so work can continue cleanly within a smaller context window. " +
+	"Be concise, factual, and preserve: (1) the user's goal and constraints, (2) files inspected or modified (exact relative paths), " +
+	"(3) key findings, command/test results, and remaining bugs, (4) failed approaches not to repeat, and (5) the immediate next step. " +
+	"Do not invent file paths or output."
+
+type exchange struct {
+	start int // inclusive index into activeIdxs
+	end   int // exclusive index into activeIdxs
 }
 
-func NewTurn(messages ...Message) Turn {
-	turn := Turn{}
-	for _, msg := range messages {
-		turn.Append(msg)
-	}
-	return turn
-}
-
-func (t *Turn) Append(msg Message) {
-	t.Messages = append(t.Messages, msg)
+type CompactionPlan struct {
+	CompactEnd int
+	Messages   []openai.ChatCompletionMessageParamUnion
 }
 
 type ContextManager struct {
-	History []Turn
-	System  Message
-	Session *Session
-	tools   *tools.Registry
+	mu sync.RWMutex
 
-	MaxTokens           int64
-	lastPromptCharCount int64
-	reservedTokenCount  int64
-	estimator           *TokenEstimator
+	history        []Message
+	system         Message
+	session        *Session
+	tools          *tools.Registry
+	toolSchemaByte int
+
+	maxTokens          int64
+	reservedTokenCount int64
+	lastPromptBytes    int64
+	maskBefore         int
+	activeStart        int
+	estimator          *TokenEstimator
 }
 
-func NewContextManager(system string, maxTokens int, session *Session, tools *tools.Registry) *ContextManager {
+func NewContextManager(system string, maxTokens int, session *Session, registry *tools.Registry) *ContextManager {
 	var msgs []Message
-	if session != nil {
-		msgs = session.history
+	if session != nil && len(session.history) > 0 {
+		msgs = slices.Clone(session.history)
 	}
+
+	activeStart := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Compaction {
+			activeStart = min(max(msgs[i].CompactedCount, 0), len(msgs))
+			break
+		}
+	}
+
 	return &ContextManager{
-		History:            loadTurns(msgs),
-		System:             Message{Role: RoleSystem, Content: system},
-		Session:            session,
-		tools:              tools,
-		MaxTokens:          int64(maxTokens),
-		estimator:          NewTokenEstimator(),
+		history:            msgs,
+		system:             Message{Role: RoleSystem, Content: system},
+		session:            session,
+		tools:              registry,
+		toolSchemaByte:     computeToolSchemaBytes(registry),
+		maxTokens:          int64(maxTokens),
 		reservedTokenCount: ReservedBuffer,
+		maskBefore:         activeStart,
+		activeStart:        activeStart,
+		estimator:          NewTokenEstimator(),
 	}
 }
 
-func loadTurns(messages []Message) []Turn {
-	var turns []Turn
-	var currTurn Turn
-	started := false
-	for _, msg := range messages {
-		if msg.Role == RoleUser {
-			if started {
-				turns = append(turns, currTurn)
-			}
-			currTurn, started = NewTurn(), true
-		} else if !started {
-			currTurn, started = NewTurn(), true
-		}
-		currTurn.Append(msg)
+func computeToolSchemaBytes(registry *tools.Registry) int {
+	if registry == nil {
+		return 0
 	}
-	if started {
-		turns = append(turns, currTurn)
+	defs := registry.ToOpenAI()
+	if len(defs) == 0 {
+		return 0
 	}
-	return turns
+	b, err := json.Marshal(defs)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+func (m *ContextManager) SetMaxTokens(maxTokens int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxTokens = int64(maxTokens)
 }
 
 func (m *ContextManager) add(msg Message) error {
-	if msg.Role == RoleUser || len(m.History) == 0 {
-		m.History = append(m.History, NewTurn(msg))
-	} else {
-		m.History[len(m.History)-1].Append(msg)
-	}
-	if m.Session != nil {
-		if err := m.Session.Append(msg); err != nil {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.history = append(m.history, msg)
+	if m.session != nil {
+		if err := m.session.Append(msg); err != nil {
 			return fmt.Errorf("persist message: %w", err)
 		}
 	}
@@ -114,36 +139,339 @@ func (m *ContextManager) AddToolMessage(toolCallID, content string) error {
 }
 
 func (m *ContextManager) UpdateUsage(usage openai.CompletionUsage) {
-	if usage.PromptTokens > 0 && m.lastPromptCharCount > 0 {
-		m.estimator.Update(int(m.lastPromptCharCount), int(usage.PromptTokens))
+	if usage.PromptTokens <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastPromptBytes > 0 {
+		m.estimator.Update(int(m.lastPromptBytes), int(usage.PromptTokens))
 	}
 }
 
-func (m *ContextManager) toolSchemaCharCount() int {
-	if m.tools == nil {
-		return 0
+func (m *ContextManager) TightenEstimator(factor float64) {
+	m.estimator.Tighten(factor)
+}
+
+func (m *ContextManager) effectiveBudgetLocked() int {
+	reserved := min(m.reservedTokenCount, max(m.maxTokens/4, 0))
+	return int(max(m.maxTokens-reserved, 0))
+}
+
+func (m *ContextManager) latestActiveCompactionLocked() (string, bool) {
+	for i := len(m.history) - 1; i >= m.activeStart; i-- {
+		if m.history[i].Compaction {
+			return m.history[i].Content, true
+		}
 	}
-	defs := m.tools.ToOpenAI()
-	if len(defs) == 0 {
-		return 0
+	return "", false
+}
+
+func (m *ContextManager) activeExchangesLocked() ([]int, []exchange) {
+	activeIdxs := make([]int, 0, max(0, len(m.history)-m.activeStart))
+	for i := m.activeStart; i < len(m.history); i++ {
+		if !m.history[i].Compaction {
+			activeIdxs = append(activeIdxs, i)
+		}
 	}
-	b, err := json.Marshal(defs)
-	if err != nil {
-		return 0
+
+	var exchanges []exchange
+	for k := 0; k < len(activeIdxs); {
+		msg := m.history[activeIdxs[k]]
+		if msg.Role == RoleAssistant && len(msg.ToolCalls) > 0 {
+			end := k + 1
+			for end < len(activeIdxs) && m.history[activeIdxs[end]].Role == RoleTool {
+				end++
+			}
+			exchanges = append(exchanges, exchange{start: k, end: end})
+			k = end
+			continue
+		}
+		exchanges = append(exchanges, exchange{start: k, end: k + 1})
+		k++
 	}
-	return len(b)
+	return activeIdxs, exchanges
+}
+
+func (m *ContextManager) buildPromptLocked(activeIdxs []int, exchanges []exchange, startEx, maskBefore int) []Message {
+	sysMsg := m.system
+	if summary, ok := m.latestActiveCompactionLocked(); ok && summary != "" {
+		sysMsg.Content += "\n\n[Previous conversation summary]\n" + summary
+	}
+
+	if startEx >= len(exchanges) {
+		return []Message{sysMsg}
+	}
+
+	callTargets := make(map[string]string)
+	for _, idx := range activeIdxs {
+		msg := m.history[idx]
+		if msg.Role == RoleAssistant {
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" {
+					callTargets[tc.ID] = formatCallTarget(tc)
+				}
+			}
+		}
+	}
+
+	firstActiveHistIdx := activeIdxs[exchanges[startEx].start]
+	bodyCap := 2 + len(activeIdxs) - exchanges[startEx].start
+	msgs := make([]Message, 0, bodyCap)
+	msgs = append(msgs, sysMsg)
+
+	// Pin the active user goal when pruning/compaction cuts into the middle of a multi-step task.
+	// This keeps both the task instructions intact and the role sequence valid (System -> User -> Assistant).
+	if m.history[firstActiveHistIdx].Role != RoleUser {
+		for i := firstActiveHistIdx - 1; i >= 0; i-- {
+			if m.history[i].Compaction {
+				continue
+			}
+			if m.history[i].Role == RoleUser {
+				msgs = append(msgs, m.history[i])
+				break
+			}
+		}
+	}
+
+	for _, ex := range exchanges[startEx:] {
+		for k := ex.start; k < ex.end; k++ {
+			histIdx := activeIdxs[k]
+			msg := m.history[histIdx]
+			if msg.Role == RoleTool && histIdx < maskBefore && len(msg.Content) > minMaskOutputBytes {
+				msg.Content = maskedToolStub(msg.ToolCallID, len(msg.Content), callTargets)
+			}
+			msgs = append(msgs, msg)
+		}
+	}
+	return sanitizeToolMessages(msgs)
+}
+
+func (m *ContextManager) estimatePromptTokensLocked(msgs []Message) int {
+	totalBytes := m.toolSchemaByte
+	for _, msg := range msgs {
+		totalBytes += msg.CharCount()
+	}
+	return m.estimator.Estimate(totalBytes)
+}
+
+// NeedsCompaction checks if the active prompt exceeds the high watermark even after
+// advancing observation masking, and returns a compaction plan if older exchanges can be summarized.
+func (m *ContextManager) NeedsCompaction() (CompactionPlan, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	budget := m.effectiveBudgetLocked()
+	if budget <= 0 {
+		return CompactionPlan{}, false
+	}
+	activeIdxs, exchanges := m.activeExchangesLocked()
+	if len(exchanges) < 2 {
+		return CompactionPlan{}, false
+	}
+
+	highWatermark := int(float64(budget) * highWatermarkRatio)
+	lowWatermark := int(float64(budget) * lowWatermarkRatio)
+
+	msgs := m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+	if m.estimatePromptTokensLocked(msgs) <= highWatermark {
+		return CompactionPlan{}, false
+	}
+
+	// Stage 1: try zero-cost observation masking before spending an LLM call on compaction.
+	safeKeep := max(1, min(keepRawExchanges, len(exchanges)))
+	maskLimit := len(exchanges) - safeKeep
+	for exIdx := 0; exIdx < maskLimit; exIdx++ {
+		nextMask := activeIdxs[exchanges[exIdx].end-1] + 1
+		if nextMask <= m.maskBefore {
+			continue
+		}
+		m.maskBefore = nextMask
+		msgs = m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+		if m.estimatePromptTokensLocked(msgs) <= lowWatermark {
+			return CompactionPlan{}, false
+		}
+	}
+	if m.estimatePromptTokensLocked(msgs) <= highWatermark {
+		return CompactionPlan{}, false
+	}
+
+	// Stage 2: keep ~25% of budget raw at the tail and summarize the older portion.
+	keepTarget := max(1, int(float64(budget)*keepRecentRatio))
+	keptTokens := 0
+	splitEx := len(exchanges) - 1
+	for i := len(exchanges) - 1; i >= 1; i-- {
+		ex := exchanges[i]
+		for k := ex.start; k < ex.end; k++ {
+			keptTokens += m.estimator.EstimateMessage(m.history[activeIdxs[k]])
+		}
+		splitEx = i
+		if keptTokens >= keepTarget {
+			break
+		}
+	}
+	if splitEx < 1 {
+		return CompactionPlan{}, false
+	}
+
+	compactEnd := activeIdxs[exchanges[splitEx].start]
+	transcript := m.buildCompactionTranscriptLocked(activeIdxs[:exchanges[splitEx].start], int(float64(budget)*0.65))
+	if transcript == "" {
+		return CompactionPlan{}, false
+	}
+
+	return CompactionPlan{
+		CompactEnd: compactEnd,
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(compactionSystemPrompt),
+			openai.UserMessage(transcript),
+		},
+	}, true
+}
+
+func (m *ContextManager) buildCompactionTranscriptLocked(idxs []int, maxTranscriptTokens int) string {
+	callTargets := make(map[string]string)
+	for _, idx := range idxs {
+		msg := m.history[idx]
+		if msg.Role == RoleAssistant {
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" {
+					callTargets[tc.ID] = formatCallTarget(tc)
+				}
+			}
+		}
+	}
+
+	var sections []string
+	if summary, ok := m.latestActiveCompactionLocked(); ok && summary != "" {
+		sections = append(sections, "[Prior summary]\n"+summary)
+	}
+	for _, idx := range idxs {
+		msg := m.history[idx]
+		switch msg.Role {
+		case RoleUser:
+			sections = append(sections, "USER:\n"+truncateUTF8(msg.Content, 2000))
+		case RoleAssistant:
+			var b strings.Builder
+			b.WriteString("ASSISTANT:")
+			if msg.Content != "" {
+				b.WriteByte('\n')
+				b.WriteString(truncateUTF8(msg.Content, 1500))
+			}
+			for _, tc := range msg.ToolCalls {
+				fmt.Fprintf(&b, "\n[tool_call %s %s]", tc.Name, truncateUTF8(tc.Arguments, 300))
+			}
+			sections = append(sections, b.String())
+		case RoleTool:
+			content := msg.Content
+			if idx < m.maskBefore && len(content) > minMaskOutputBytes {
+				content = maskedToolStub(msg.ToolCallID, len(content), callTargets)
+			} else {
+				content = truncateUTF8(content, 800)
+			}
+			target := callTargets[msg.ToolCallID]
+			if target == "" {
+				target = msg.ToolCallID
+			}
+			sections = append(sections, fmt.Sprintf("TOOL (%s):\n%s", target, content))
+		}
+	}
+
+	if len(sections) == 0 {
+		return ""
+	}
+
+	var kept []string
+	tokens := 0
+	for i := len(sections) - 1; i >= 0; i-- {
+		t := m.estimator.EstimateString(sections[i])
+		if len(kept) > 0 && tokens+t > maxTranscriptTokens {
+			break
+		}
+		kept = append(kept, sections[i])
+		tokens += t
+	}
+	slices.Reverse(kept)
+	return strings.Join(kept, "\n\n---\n\n")
+}
+
+func (m *ContextManager) ApplyCompaction(compactEnd int, summary string) error {
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if compactEnd <= m.activeStart || compactEnd > len(m.history) {
+		return nil
+	}
+	msg := Message{
+		Role:           RoleAssistant,
+		Content:        summary,
+		Compaction:     true,
+		CompactedCount: compactEnd,
+	}
+	m.history = append(m.history, msg)
+	m.activeStart = compactEnd
+	m.maskBefore = max(m.maskBefore, compactEnd)
+
+	if m.session != nil {
+		if err := m.session.Append(msg); err != nil {
+			return fmt.Errorf("persist compaction: %w", err)
+		}
+	}
+	return nil
+}
+
+// ForceShrink tightens estimation and discards at least a quarter of older active exchanges
+// when the backend rejects a prompt with a context-overflow error.
+func (m *ContextManager) ForceShrink() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.estimator.Tighten(0.80)
+	activeIdxs, exchanges := m.activeExchangesLocked()
+	if len(exchanges) == 0 {
+		return false
+	}
+
+	changed := false
+	lastMask := activeIdxs[exchanges[len(exchanges)-1].start]
+	if m.maskBefore < lastMask {
+		m.maskBefore = lastMask
+		changed = true
+	}
+
+	if len(exchanges) > 1 {
+		dropEx := max(1, len(exchanges)/4)
+		if dropEx >= len(exchanges) {
+			dropEx = len(exchanges) - 1
+		}
+		newStart := activeIdxs[exchanges[dropEx].start]
+		if newStart > m.activeStart {
+			m.activeStart = newStart
+			m.maskBefore = max(m.maskBefore, newStart)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (m *ContextManager) Context() ([]openai.ChatCompletionMessageParamUnion, error) {
-	ctx, err := m.assembleContext()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ctx, err := m.assembleContextLocked()
 	if err != nil {
 		return nil, err
 	}
 
-	charCount := m.toolSchemaCharCount()
+	byteCount := m.toolSchemaByte
 	out := make([]openai.ChatCompletionMessageParamUnion, 0, len(ctx))
 	for _, msg := range ctx {
-		charCount += msg.CharCount()
+		byteCount += msg.CharCount()
 		p, err := msg.ToOpenAI()
 		if err != nil {
 			return nil, fmt.Errorf("convert message (role=%s): %w", msg.Role, err)
@@ -151,52 +479,118 @@ func (m *ContextManager) Context() ([]openai.ChatCompletionMessageParamUnion, er
 		out = append(out, p)
 	}
 
-	m.lastPromptCharCount = int64(charCount)
+	m.lastPromptBytes = int64(byteCount)
 	return out, nil
 }
 
-func (m *ContextManager) assembleContext() ([]Message, error) {
-	var ids []int
-	used := m.estimator.EstimateMessage(m.System) + m.estimator.Estimate(m.toolSchemaCharCount())
-	msgCount := 1
-	reserved := min(m.reservedTokenCount, max(m.MaxTokens/4, 0))
-	budget := m.MaxTokens - reserved
+func (m *ContextManager) assembleContextLocked() ([]Message, error) {
+	budget := m.effectiveBudgetLocked()
+	activeIdxs, exchanges := m.activeExchangesLocked()
+	if len(exchanges) == 0 {
+		msgs := m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+		return m.fitToBudgetLocked(msgs, budget)
+	}
 
-	for i, turn := range slices.Backward(m.History) {
-		tokenCount := m.estimator.EstimateTurn(turn)
-		if used+tokenCount > int(budget) {
-			break
+	highWatermark := int(float64(budget) * highWatermarkRatio)
+	lowWatermark := int(float64(budget) * lowWatermarkRatio)
+
+	// Fast path: keep activeStart and maskBefore static so vLLM/llama.cpp KV prefix stays hot.
+	msgs := m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+	if m.estimatePromptTokensLocked(msgs) <= highWatermark {
+		return msgs, nil
+	}
+
+	// Stage 1: advance monotonic observation masking across older exchanges in one batch.
+	safeKeep := max(1, min(keepRawExchanges, len(exchanges)))
+	maskLimit := len(exchanges) - safeKeep
+	for exIdx := 0; exIdx < maskLimit; exIdx++ {
+		nextMask := activeIdxs[exchanges[exIdx].end-1] + 1
+		if nextMask <= m.maskBefore {
+			continue
 		}
-		ids = append(ids, i)
-		msgCount += len(turn.Messages)
-		used += tokenCount
+		m.maskBefore = nextMask
+		msgs = m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+		if m.estimatePromptTokensLocked(msgs) <= lowWatermark {
+			return msgs, nil
+		}
+	}
+	if m.estimatePromptTokensLocked(msgs) <= budget {
+		return msgs, nil
 	}
 
-	if len(ids) == 0 && len(m.History) > 0 {
-		lastIdx := len(m.History) - 1
-		lastTurn := m.History[lastIdx]
-		if used+m.estimator.EstimateTurn(lastTurn) <= int(m.MaxTokens) {
-			ids = append(ids, lastIdx)
-			msgCount += len(lastTurn.Messages)
+	// Stage 2: allow masking up to everything except the very last exchange.
+	if len(exchanges) > 1 {
+		for exIdx := max(0, maskLimit); exIdx < len(exchanges)-1; exIdx++ {
+			nextMask := activeIdxs[exchanges[exIdx].end-1] + 1
+			if nextMask <= m.maskBefore {
+				continue
+			}
+			m.maskBefore = nextMask
+			msgs = m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+			if m.estimatePromptTokensLocked(msgs) <= budget {
+				return msgs, nil
+			}
 		}
 	}
 
-	if len(ids) == 0 {
-		return nil, fmt.Errorf("context too small for prompt")
+	// Stage 3: deterministic exchange pruning fallback (preserving at least the latest exchange).
+	for startEx := 1; startEx < len(exchanges); startEx++ {
+		m.activeStart = activeIdxs[exchanges[startEx].start]
+		m.maskBefore = max(m.maskBefore, m.activeStart)
+		msgs = m.buildPromptLocked(activeIdxs, exchanges, startEx, m.maskBefore)
+		if m.estimatePromptTokensLocked(msgs) <= lowWatermark ||
+			(startEx == len(exchanges)-1 && m.estimatePromptTokensLocked(msgs) <= budget) {
+			return msgs, nil
+		}
 	}
 
-	ctx := make([]Message, 0, msgCount)
-	ctx = append(ctx, m.System)
-	for _, id := range slices.Backward(ids) {
-		turn := m.History[id]
-		ctx = append(ctx, turn.Messages...)
+	// Stage 4: single huge exchange still exceeds budget — head+tail trim oversized outputs in prompt view.
+	return m.fitToBudgetLocked(msgs, budget)
+}
+
+func (m *ContextManager) fitToBudgetLocked(msgs []Message, budget int) ([]Message, error) {
+	if m.estimatePromptTokensLocked(msgs) <= budget {
+		return msgs, nil
 	}
-	return sanitizeToolMessages(ctx), nil
+
+	fitted := slices.Clone(msgs)
+	baseBytes := m.toolSchemaByte + fitted[0].CharCount()
+	if m.estimator.Estimate(baseBytes) > budget {
+		return nil, fmt.Errorf("context too small for system prompt and tools (budget=%d tokens)", budget)
+	}
+
+	// First shrink oversized tool messages, then non-system messages if needed.
+	for _, pass := range []Role{RoleTool, ""} {
+		for i := 1; i < len(fitted); i++ {
+			if m.estimatePromptTokensLocked(fitted) <= budget {
+				return fitted, nil
+			}
+			if pass != "" && fitted[i].Role != pass {
+				continue
+			}
+			overTokens := m.estimatePromptTokensLocked(fitted) - budget
+			if overTokens <= 0 {
+				return fitted, nil
+			}
+			// Convert token excess conservatively to byte allowance.
+			cutBytes := max(512, overTokens*4)
+			if len(fitted[i].Content) > 256 {
+				target := max(128, len(fitted[i].Content)-cutBytes)
+				fitted[i].Content = headTailTruncate(fitted[i].Content, target)
+			}
+		}
+	}
+
+	if m.estimatePromptTokensLocked(fitted) > budget {
+		return nil, fmt.Errorf("context too small for prompt (budget=%d tokens)", budget)
+	}
+	return fitted, nil
 }
 
 func sanitizeToolMessages(msgs []Message) []Message {
 	out := make([]Message, 0, len(msgs))
 	var pending []string
+	pendingSet := make(map[string]bool)
 	answered := make(map[string]bool)
 
 	flushPending := func() {
@@ -210,12 +604,13 @@ func sanitizeToolMessages(msgs []Message) []Message {
 			}
 		}
 		pending = pending[:0]
+		clear(pendingSet)
 		clear(answered)
 	}
 
 	for _, msg := range msgs {
 		if msg.Role == RoleTool {
-			if len(pending) == 0 {
+			if len(pending) == 0 || !pendingSet[msg.ToolCallID] || answered[msg.ToolCallID] {
 				continue
 			}
 			answered[msg.ToolCallID] = true
@@ -229,6 +624,7 @@ func sanitizeToolMessages(msgs []Message) []Message {
 			for _, tc := range msg.ToolCalls {
 				if tc.ID != "" {
 					pending = append(pending, tc.ID)
+					pendingSet[tc.ID] = true
 				}
 			}
 		}
@@ -237,12 +633,68 @@ func sanitizeToolMessages(msgs []Message) []Message {
 	return out
 }
 
-func (m *ContextManager) GetTokenCount() int {
-	total := m.estimator.EstimateMessage(m.System) + m.estimator.Estimate(m.toolSchemaCharCount())
-	for _, turn := range m.History {
-		total += m.estimator.EstimateTurn(turn)
+func formatCallTarget(tc ToolCall) string {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(tc.Arguments), &obj); err == nil {
+		for _, key := range []string{"path", "command", "query", "cwd"} {
+			if s, ok := obj[key].(string); ok && s != "" {
+				return fmt.Sprintf("%s(%s=%q)", tc.Name, key, truncateUTF8(s, 48))
+			}
+		}
 	}
-	return total
+	return tc.Name
+}
+
+func maskedToolStub(toolCallID string, byteLen int, callTargets map[string]string) string {
+	if target := callTargets[toolCallID]; target != "" {
+		return fmt.Sprintf("[output omitted: %s, %d bytes; re-run if needed]", target, byteLen)
+	}
+	return fmt.Sprintf("[output omitted: %d bytes]", byteLen)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return "..."
+	}
+	cut := maxBytes - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
+func headTailTruncate(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const markerFmt = "\n[... omitted %d bytes ...]\n"
+	if maxBytes <= 64 {
+		return truncateUTF8(s, maxBytes)
+	}
+	usable := maxBytes - 40
+	headLen := usable / 4
+	tailLen := usable - headLen
+	for headLen > 0 && !utf8.RuneStart(s[headLen]) {
+		headLen--
+	}
+	tailStart := len(s) - tailLen
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	omitted := max(0, tailStart-headLen)
+	return s[:headLen] + fmt.Sprintf(markerFmt, omitted) + s[tailStart:]
+}
+
+func (m *ContextManager) GetTokenCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	activeIdxs, exchanges := m.activeExchangesLocked()
+	msgs := m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
+	return m.estimatePromptTokensLocked(msgs)
 }
 
 func (m *ContextManager) EstimateTokens(chars int) int {
@@ -254,5 +706,7 @@ func (m *ContextManager) EstimateString(s string) int {
 }
 
 func (m *ContextManager) LastPromptTokenEstimate() int {
-	return m.estimator.Estimate(int(m.lastPromptCharCount))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.estimator.Estimate(int(m.lastPromptBytes))
 }

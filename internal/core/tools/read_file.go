@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	defaultReadFileLines = 400
+	defaultReadFileLines = 250
 	maxReadFileLineBytes = 10 * 1024 * 1024
 )
 

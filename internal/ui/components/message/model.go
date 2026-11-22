@@ -50,6 +50,9 @@ func FromMessages(msgs []memory.Message) []Model {
 	pending := make(map[string]int)
 
 	for _, m := range msgs {
+		if m.Compaction {
+			continue
+		}
 		switch m.Role {
 		case memory.RoleUser:
 			models = append(models, New(MessageUserResponse, m.Content))
@@ -82,6 +85,9 @@ func FromMessages(msgs []memory.Message) []Model {
 		default:
 			models = append(models, New(MessageError, "unknown role: "+string(m.Role)))
 		}
+	}
+	for _, idx := range pending {
+		models[idx].CompleteToolCall("", "", "error: tool call interrupted before completion", true)
 	}
 
 	return models

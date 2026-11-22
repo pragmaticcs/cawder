@@ -50,11 +50,13 @@ type Model struct {
 	sessionPicker picker.Model[SessionItem]
 
 	// State
-	mode       TUIMode
-	responding bool
-	startTime  time.Time
-	elapsed    time.Duration
-	tokenCount int
+	mode          TUIMode
+	responding    bool
+	startTime     time.Time
+	elapsed       time.Duration
+	tokenCount    int
+	statusMsg     string
+	needTokenSync bool
 
 	// Dimensions
 	width  int

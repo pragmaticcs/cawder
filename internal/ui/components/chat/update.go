@@ -55,6 +55,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 	case ChatEventAgentError:
 		m.flushStreaming()
+		m.finishRunningTools("error: " + msg.Error.Error())
 		m.messages = append(m.messages, message.New(message.MessageError, msg.Error.Error()))
 		m.sync(false)
 		return m, nil
@@ -111,6 +112,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 	case ChatEventAgentDone:
 		m.flushStreaming()
+		m.finishRunningTools("cancelled")
 		m.sync(false)
 		return m, nil
 
@@ -133,6 +135,15 @@ func (m *Model) flushStreaming() {
 	}
 	m.messages = append(m.messages, *m.streaming)
 	m.streaming = nil
+}
+
+func (m *Model) finishRunningTools(reason string) {
+	for i := range m.messages {
+		if m.messages[i].Type == message.MessageToolCall &&
+			m.messages[i].Tool.Status == message.ToolStatusRunning {
+			m.messages[i].CompleteToolCall("", "", reason, true)
+		}
+	}
 }
 
 func (m *Model) sync(forceBottom bool) {

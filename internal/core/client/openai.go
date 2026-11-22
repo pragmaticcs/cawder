@@ -53,25 +53,7 @@ func NewOpenAIClient(baseUrl string, apiKey string) *OpenAIClient {
 	}
 }
 
-func (c *OpenAIClient) Invoke(
-	ctx context.Context,
-	modelName string,
-	messages []openai.ChatCompletionMessageParamUnion,
-	tools []openai.ChatCompletionToolParam,
-	sampling SamplingParams,
-) <-chan OpenAIResponse {
-	params := openai.ChatCompletionNewParams{
-		Model:    modelName,
-		Messages: messages,
-		StreamOptions: openai.ChatCompletionStreamOptionsParam{
-			IncludeUsage: openai.Bool(true),
-		},
-	}
-
-	if len(tools) > 0 {
-		params.Tools = tools
-	}
-
+func applySamplingParams(params *openai.ChatCompletionNewParams, sampling SamplingParams) []option.RequestOption {
 	if sampling.Temperature != nil {
 		params.Temperature = openai.Float(*sampling.Temperature)
 	}
@@ -101,6 +83,28 @@ func (c *OpenAIClient) Invoke(
 	for k, v := range sampling.Extra {
 		opts = append(opts, option.WithJSONSet(k, v))
 	}
+	return opts
+}
+
+func (c *OpenAIClient) Invoke(
+	ctx context.Context,
+	modelName string,
+	messages []openai.ChatCompletionMessageParamUnion,
+	tools []openai.ChatCompletionToolParam,
+	sampling SamplingParams,
+) <-chan OpenAIResponse {
+	params := openai.ChatCompletionNewParams{
+		Model:    modelName,
+		Messages: messages,
+		StreamOptions: openai.ChatCompletionStreamOptionsParam{
+			IncludeUsage: openai.Bool(true),
+		},
+	}
+
+	if len(tools) > 0 {
+		params.Tools = tools
+	}
+	opts := applySamplingParams(&params, sampling)
 
 	stream := c.api.Chat.Completions.NewStreaming(ctx, params, opts...)
 
@@ -129,6 +133,37 @@ func (c *OpenAIClient) Invoke(
 		}
 	}()
 	return out
+}
+
+func (c *OpenAIClient) Complete(
+	ctx context.Context,
+	modelName string,
+	messages []openai.ChatCompletionMessageParamUnion,
+	maxTokens int,
+	sampling SamplingParams,
+) (string, *openai.CompletionUsage, error) {
+	params := openai.ChatCompletionNewParams{
+		Model:    modelName,
+		Messages: messages,
+	}
+	if maxTokens > 0 {
+		params.MaxTokens = openai.Int(int64(maxTokens))
+	}
+	opts := applySamplingParams(&params, sampling)
+
+	resp, err := c.api.Chat.Completions.New(ctx, params, opts...)
+	if err != nil {
+		return "", nil, fmt.Errorf("openai completion error: %w", err)
+	}
+	var usage *openai.CompletionUsage
+	if resp.Usage.TotalTokens > 0 || resp.Usage.PromptTokens > 0 {
+		u := resp.Usage
+		usage = &u
+	}
+	if len(resp.Choices) == 0 {
+		return "", usage, fmt.Errorf("openai completion returned no choices")
+	}
+	return resp.Choices[0].Message.Content, usage, nil
 }
 
 type sseFilterTransport struct {

@@ -65,6 +65,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.responding || strings.TrimSpace(prompt) == "" {
 					return m, nil
 				}
+				m.statusMsg = ""
+				m.needTokenSync = false
 
 				var cmd tea.Cmd
 				m.chat, cmd = m.chat.Update(chat.ChatEventUserMessage{Content: prompt})
@@ -81,7 +83,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						cmds = append(cmds, errCmd)
 						return m, tea.Batch(cmds...)
 					}
-					m.agent = core.NewAgentLoop(m.selectedModel, m.config.System, newSession)
+					m.agent = core.NewAgentLoop(m.selectedModel, m.config.System, newSession, m.config.Sandbox)
 					m.tokenCount = m.agent.TokenCount()
 				}
 
@@ -101,6 +103,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Batch(cmds...)
 
 			case key.Matches(msg, keys.Keys.SelectModel):
+				if m.responding {
+					return m, nil
+				}
 				m.mode = TUIModeModelSelect
 				innerW, innerH := m.innerSize()
 				modelKeys := slices.Sorted(maps.Keys(m.config.Models))
@@ -119,6 +124,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case key.Matches(msg, keys.Keys.SelectSession):
+				if m.responding {
+					return m, nil
+				}
 				sessions, err := m.sessions.List()
 				if err != nil {
 					var errCmd tea.Cmd
@@ -254,9 +262,17 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 	switch e := ev.(type) {
 	case core.AgentEventInvoke:
 		m.agentCh = e.Ch
+		if m.agent != nil {
+			m.tokenCount = m.agent.TokenCount()
+		}
 		return m, listenForAgent(m.runID, m.agentCh)
-
+	case core.AgentEventStatus:
+		m.statusMsg = e.Message
+		m.needTokenSync = true
+		return m, listenForAgent(m.runID, m.agentCh)
 	case core.AgentEventResponseChunk:
+		m.syncTokenCount()
+		m.statusMsg = ""
 		m.tokenCount += e.TokenCount
 		var cmd tea.Cmd
 		m.chat, cmd = m.chat.Update(chat.ChatEventAgentChunk{
@@ -266,6 +282,8 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 		return m, tea.Batch(cmd, listenForAgent(m.runID, m.agentCh))
 
 	case core.AgentEventReasoningChunk:
+		m.syncTokenCount()
+		m.statusMsg = ""
 		m.tokenCount += e.TokenCount
 		var cmd tea.Cmd
 		m.chat, cmd = m.chat.Update(chat.ChatEventAgentChunk{
@@ -275,6 +293,8 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 		return m, tea.Batch(cmd, listenForAgent(m.runID, m.agentCh))
 
 	case core.AgentEventToolCallStart:
+		m.syncTokenCount()
+		m.statusMsg = ""
 		var cmd tea.Cmd
 		m.chat, cmd = m.chat.Update(chat.ChatEventToolCallStart{
 			ID:   e.Call.ID,
@@ -294,6 +314,7 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 
 	case core.AgentEventToolResult:
 		m.tokenCount += e.TokenCount
+		m.needTokenSync = true
 		var cmd tea.Cmd
 		m.chat, cmd = m.chat.Update(chat.ChatEventToolCallResult{
 			ID:      e.Call.ID,
@@ -307,6 +328,12 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 	case core.AgentEventDone:
 		m.responding = false
 		m.agentCh = nil
+		m.needTokenSync = false
+		if strings.HasPrefix(m.statusMsg, "Compacting") ||
+			strings.HasPrefix(m.statusMsg, "Context limit") ||
+			strings.HasPrefix(m.statusMsg, "Malformed") {
+			m.statusMsg = ""
+		}
 		if m.cancel != nil {
 			m.cancel()
 			m.cancel = nil
@@ -319,6 +346,8 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 	case core.AgentEventError:
 		m.responding = false
 		m.agentCh = nil
+		m.needTokenSync = false
+		m.statusMsg = ""
 		if m.cancel != nil {
 			m.cancel()
 			m.cancel = nil
@@ -353,6 +382,8 @@ func (m Model) cancelRun() Model {
 	m.runID++
 	m.responding = false
 	m.agentCh = nil
+	m.statusMsg = ""
+	m.needTokenSync = false
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
@@ -377,4 +408,11 @@ func (m Model) reportError(err error) (Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.chat, cmd = m.chat.Update(chat.ChatEventAgentError{Error: err})
 	return m, cmd
+}
+
+func (m *Model) syncTokenCount() {
+	if m.needTokenSync && m.agent != nil {
+		m.tokenCount = m.agent.TokenCount()
+		m.needTokenSync = false
+	}
 }

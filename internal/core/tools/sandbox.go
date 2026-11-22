@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/pragmaticcs/cawder/internal/core/config"
 )
 
 var destructivePatterns = []struct {
@@ -37,14 +39,20 @@ var rootPaths = map[string]bool{
 	`c:\`: true, `c:\*`: true, "c:/": true, "c:/*": true,
 }
 
-type CmdWrapper func(cwd, shell string, args []string) (string, []string)
+type CmdWrapper interface {
+	WrapCommand(absCwd, shell string, args []string) (bin string, wrappedArgs []string, env []string, err error)
+	Close() error
+}
 
 type Sandbox struct {
-	rawDir  string
-	dir     string
-	root    *os.Root
-	wrapCmd CmdWrapper
-	tmpSeq  atomic.Uint64
+	rawDir          string
+	dir             string
+	root            *os.Root
+	wrapCmd         CmdWrapper
+	protectGitHooks bool
+	networkEnabled  bool
+	warning         string
+	tmpSeq          atomic.Uint64
 }
 
 func NewSandbox(dir string, wrapCmd ...CmdWrapper) (*Sandbox, error) {
@@ -69,11 +77,31 @@ func NewSandbox(dir string, wrapCmd ...CmdWrapper) (*Sandbox, error) {
 		wrapper = wrapCmd[0]
 	}
 	return &Sandbox{
-		rawDir:  rawAbs,
-		dir:     realAbs,
-		root:    root,
-		wrapCmd: wrapper,
+		rawDir:          rawAbs,
+		dir:             realAbs,
+		root:            root,
+		wrapCmd:         wrapper,
+		protectGitHooks: true,
 	}, nil
+}
+
+func NewConfiguredSandbox(dir string, cfg config.SandboxConfig) (*Sandbox, error) {
+	cfg = cfg.WithDefaults()
+	sb, err := NewSandbox(dir)
+	if err != nil {
+		return nil, err
+	}
+	sb.protectGitHooks = cfg.ProtectGitHooks == nil || *cfg.ProtectGitHooks
+	sb.networkEnabled = cfg.Network
+
+	wrapper, warn, err := NewCommandSandbox(sb.dir, cfg)
+	if err != nil {
+		_ = sb.Close()
+		return nil, err
+	}
+	sb.wrapCmd = wrapper
+	sb.warning = warn
+	return sb, nil
 }
 
 func (s *Sandbox) Dir() string {
@@ -83,11 +111,37 @@ func (s *Sandbox) Dir() string {
 	return s.dir
 }
 
+func (s *Sandbox) Warning() string {
+	if s == nil {
+		return ""
+	}
+	return s.warning
+}
+
+func (s *Sandbox) IsSandboxed() bool {
+	return s != nil && s.wrapCmd != nil
+}
+
+func (s *Sandbox) NetworkEnabled() bool {
+	return s != nil && s.networkEnabled
+}
+
 func (s *Sandbox) Close() error {
-	if s == nil || s.root == nil {
+	if s == nil {
 		return nil
 	}
-	return s.root.Close()
+	var errs []error
+	if s.wrapCmd != nil {
+		if err := s.wrapCmd.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.root != nil {
+		if err := s.root.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Sandbox) Resolve(p string) (string, error) {
@@ -115,6 +169,17 @@ func (s *Sandbox) Resolve(p string) (string, error) {
 
 func escapesRoot(rel string) bool {
 	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (s *Sandbox) isProtectedRel(rel string) bool {
+	slash := strings.ToLower(filepath.ToSlash(rel))
+	if slash == ".cawder" || strings.HasPrefix(slash, ".cawder/") {
+		return true
+	}
+	if s.protectGitHooks && (slash == ".git/hooks" || strings.HasPrefix(slash, ".git/hooks/")) {
+		return true
+	}
+	return false
 }
 
 func (s *Sandbox) FS() fs.FS {
@@ -181,11 +246,21 @@ func (s *Sandbox) WriteFileAtomic(p string, data []byte, mode fs.FileMode) error
 	if rel == "." {
 		return errors.New("cannot write to workspace root directory")
 	}
+	if s.isProtectedRel(rel) {
+		return fmt.Errorf("refused write to protected path %q", p)
+	}
 
 	parent := filepath.Dir(rel)
 	if parent != "." {
 		if err := s.root.MkdirAll(parent, 0o755); err != nil {
 			return err
+		}
+		if realParent, err := filepath.EvalSymlinks(filepath.Join(s.dir, parent)); err == nil {
+			if realRel, rErr := filepath.Rel(s.dir, realParent); rErr == nil {
+				if escapesRoot(realRel) || s.isProtectedRel(filepath.Join(realRel, filepath.Base(rel))) {
+					return fmt.Errorf("refused write through symlink to protected path %q", p)
+				}
+			}
 		}
 	}
 
@@ -225,8 +300,10 @@ func (s *Sandbox) PrepareCommand(ctx context.Context, command, cwd string) (*exe
 	if s == nil || s.root == nil {
 		return nil, errors.New("sandbox not initialized")
 	}
-	if reason := blockedReason(command); reason != "" {
-		return nil, fmt.Errorf("refused command: %s", reason)
+	if s.wrapCmd == nil {
+		if reason := blockedReason(command); reason != "" {
+			return nil, fmt.Errorf("refused command: %s", reason)
+		}
 	}
 
 	relCwd, err := s.Resolve(cwd)
@@ -245,17 +322,32 @@ func (s *Sandbox) PrepareCommand(ctx context.Context, command, cwd string) (*exe
 	if relCwd != "." {
 		absCwd = filepath.Join(s.dir, relCwd)
 	}
+	if realCwd, err := filepath.EvalSymlinks(absCwd); err == nil {
+		if relReal, rErr := filepath.Rel(s.dir, realCwd); rErr != nil || escapesRoot(relReal) {
+			return nil, fmt.Errorf("cwd %q resolves outside workspace", cwd)
+		}
+		absCwd = realCwd
+	}
 
 	shell, shellArgs := "/bin/sh", []string{"-c", command}
 	if runtime.GOOS == "windows" {
 		shell, shellArgs = "cmd", []string{"/C", command}
 	}
+
+	var env []string
 	if s.wrapCmd != nil {
-		shell, shellArgs = s.wrapCmd(absCwd, shell, shellArgs)
+		var wErr error
+		shell, shellArgs, env, wErr = s.wrapCmd.WrapCommand(absCwd, shell, shellArgs)
+		if wErr != nil {
+			return nil, wErr
+		}
 	}
 
 	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = absCwd
+	if env != nil {
+		cmd.Env = env
+	}
 	setPlatformAttrs(cmd)
 	cmd.Cancel = func() error { return killProcessTree(cmd) }
 	cmd.WaitDelay = 3 * time.Second

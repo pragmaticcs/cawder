@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const maxToolOutputBytes = 100 * 1024
+const maxToolOutputBytes = 32 * 1024
 
 type Tool interface {
 	Name() string

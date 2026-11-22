@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -13,7 +14,17 @@ type (
 	AgentConfig struct {
 		Selected string                `toml:"selected"`
 		Models   map[string]AgentModel `toml:"models"`
+		Sandbox  SandboxConfig         `toml:"sandbox"`
 		System   string                `toml:"-"`
+	}
+	SandboxConfig struct {
+		Mode            string   `toml:"mode"`
+		Network         bool     `toml:"network"`
+		AutoToolchains  *bool    `toml:"auto_toolchains,omitempty"`
+		ProtectGitHooks *bool    `toml:"protect_git_hooks,omitempty"`
+		ROPaths         []string `toml:"ro_paths,omitempty"`
+		RWPaths         []string `toml:"rw_paths,omitempty"`
+		PassEnv         []string `toml:"pass_env,omitempty"`
 	}
 	AgentModel struct {
 		Name    string                    `toml:"name"`
@@ -34,9 +45,33 @@ type (
 	}
 )
 
+func DefaultSandboxConfig() SandboxConfig {
+	return SandboxConfig{
+		Mode:            "strict",
+		Network:         false,
+		AutoToolchains:  new(true),
+		ProtectGitHooks: new(true),
+	}
+}
+
+func (s SandboxConfig) WithDefaults() SandboxConfig {
+	s.Mode = strings.ToLower(strings.TrimSpace(s.Mode))
+	if s.Mode == "" {
+		s.Mode = "strict"
+	}
+	if s.AutoToolchains == nil {
+		s.AutoToolchains = new(true)
+	}
+	if s.ProtectGitHooks == nil {
+		s.ProtectGitHooks = new(true)
+	}
+	return s
+}
+
 func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
 		Selected: "local",
+		Sandbox:  DefaultSandboxConfig(),
 		Models: map[string]AgentModel{
 			"local": {
 				Name:    "MODEL_NAME",
@@ -93,6 +128,7 @@ func LoadConfig(dirName, fileName string) (*AgentConfig, error) {
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
+	cfg.Sandbox = cfg.Sandbox.WithDefaults()
 
 	return &cfg, nil
 }

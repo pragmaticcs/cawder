@@ -15,7 +15,7 @@ Type "cawder"
 Enter
 Sleep 2s
 
-Type "Please analyze the repo and provide a TLDR"
+Type "Please provide a TLDR of this repo."
 Enter
 
-Sleep 10s
+Sleep 15s

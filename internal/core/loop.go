@@ -3,10 +3,13 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/openai/openai-go"
 	"github.com/pragmaticcs/cawder/internal/core/client"
 	"github.com/pragmaticcs/cawder/internal/core/common"
 	"github.com/pragmaticcs/cawder/internal/core/config"
@@ -15,19 +18,29 @@ import (
 	"github.com/pragmaticcs/cawder/internal/core/tools"
 )
 
+const (
+	defaultMaxSteps       = 40
+	maxParseRetries       = 2
+	maxDuplicateToolCalls = 4
+	compactionMaxTokens   = 2048
+)
+
 type AgentLoop struct {
-	client  *client.OpenAIClient
-	parser  *parser.Parser
-	tools   *tools.Registry
-	memory  *memory.ContextManager
-	sandbox *tools.Sandbox
-	model   config.AgentModel
-	turnSeq int
-	initErr error
+	MaxSteps int
+
+	client     *client.OpenAIClient
+	parser     *parser.Parser
+	tools      *tools.Registry
+	memory     *memory.ContextManager
+	sandbox    *tools.Sandbox
+	sbWarnOnce sync.Once
+	model      config.AgentModel
+	turnSeq    int
+	initErr    error
 }
 
-func NewAgentLoop(model config.AgentModel, system string, session *memory.Session) *AgentLoop {
-	loop, err := NewAgentLoopInDir(model, system, session, ".")
+func NewAgentLoop(model config.AgentModel, system string, session *memory.Session, sandbox ...config.SandboxConfig) *AgentLoop {
+	loop, err := NewAgentLoopInDir(model, system, session, ".", sandbox...)
 	if err != nil {
 		return &AgentLoop{
 			model:   model,
@@ -37,8 +50,13 @@ func NewAgentLoop(model config.AgentModel, system string, session *memory.Sessio
 	return loop
 }
 
-func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.Session, workDir string) (*AgentLoop, error) {
-	sb, err := tools.NewSandbox(workDir)
+func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.Session, workDir string, sandbox ...config.SandboxConfig) (*AgentLoop, error) {
+	sbCfg := config.DefaultSandboxConfig()
+	if len(sandbox) > 0 {
+		sbCfg = sandbox[0].WithDefaults()
+	}
+
+	sb, err := tools.NewConfiguredSandbox(workDir, sbCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +69,13 @@ func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.S
 				"\nCurrent working directory: %s\nAlways use relative paths (e.g. \"file.txt\") for files inside the working directory.",
 				dir,
 			)
+		}
+		if sb.IsSandboxed() {
+			netState := "disabled"
+			if sb.NetworkEnabled() {
+				netState = "enabled"
+			}
+			system += fmt.Sprintf("\nCommand sandbox: active (only %s is writable; outbound network is %s).", dir, netState)
 		}
 	}
 
@@ -69,12 +94,13 @@ func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.S
 		registry,
 	)
 	return &AgentLoop{
-		client:  client.NewOpenAIClient(model.Url, model.Key),
-		parser:  parser.NewParser(parser.DefaultConventions...),
-		tools:   registry,
-		memory:  mem,
-		sandbox: sb,
-		model:   model,
+		MaxSteps: defaultMaxSteps,
+		client:   client.NewOpenAIClient(model.Url, model.Key),
+		parser:   parser.NewParser(parser.DefaultConventions...),
+		tools:    registry,
+		memory:   mem,
+		sandbox:  sb,
+		model:    model,
 	}, nil
 }
 
@@ -93,8 +119,15 @@ func (a *AgentLoop) SetModel(model config.AgentModel) {
 	a.model = model
 	a.client = client.NewOpenAIClient(model.Url, model.Key)
 	if a.memory != nil {
-		a.memory.MaxTokens = int64(model.Context)
+		a.memory.SetMaxTokens(model.Context)
 	}
+}
+
+func (a *AgentLoop) maxSteps() int {
+	if a.MaxSteps <= 0 {
+		return defaultMaxSteps
+	}
+	return a.MaxSteps
 }
 
 type agentTurn struct {
@@ -103,7 +136,10 @@ type agentTurn struct {
 	reasoning    strings.Builder
 	toolCalls    []parser.ToolCall
 	uiCallIDs    map[string]string
+	openOrder    []string
+	openUICalls  map[string]parser.ToolCall
 	err          string
+	errText      string
 	finishReason string
 }
 
@@ -144,20 +180,53 @@ func (t *agentTurn) ensureToolCallID(tc *parser.ToolCall, lockUI bool) {
 	}
 }
 
+func (t *agentTurn) trackOpenUI(tc parser.ToolCall) {
+	if t.openUICalls == nil {
+		t.openUICalls = make(map[string]parser.ToolCall)
+	}
+	key := toolCallKey(tc)
+	if _, exists := t.openUICalls[key]; !exists {
+		t.openOrder = append(t.openOrder, key)
+	}
+	t.openUICalls[key] = tc
+}
+
+func (t *agentTurn) closeOpenUI(tc parser.ToolCall) (parser.ToolCall, bool) {
+	if t.openUICalls == nil {
+		return parser.ToolCall{}, false
+	}
+	key := toolCallKey(tc)
+	openCall, exists := t.openUICalls[key]
+	if !exists {
+		return parser.ToolCall{}, false
+	}
+	delete(t.openUICalls, key)
+	return openCall, true
+}
+
 func (t *agentTurn) absorb(ev parser.Event) parser.Event {
 	switch ev.Type {
 	case parser.ParserEventText:
 		t.content.WriteString(ev.Text)
 	case parser.ParserEventReasoning:
 		t.reasoning.WriteString(ev.Text)
-	case parser.ParserEventToolCallStart, parser.ParserEventToolCallDelta:
+	case parser.ParserEventToolCallStart:
 		t.ensureToolCallID(&ev.ToolCall, true)
+		t.trackOpenUI(ev.ToolCall)
+	case parser.ParserEventToolCallDelta:
+		t.ensureToolCallID(&ev.ToolCall, true)
+		if t.openUICalls != nil {
+			if _, ok := t.openUICalls[toolCallKey(ev.ToolCall)]; ok {
+				t.openUICalls[toolCallKey(ev.ToolCall)] = ev.ToolCall
+			}
+		}
 	case parser.ParserEventToolCall:
 		t.ensureToolCallID(&ev.ToolCall, false)
 		t.toolCalls = append(t.toolCalls, ev.ToolCall)
 	case parser.ParserEventToolCallError:
-		t.content.WriteString(ev.Text)
+		t.ensureToolCallID(&ev.ToolCall, true)
 		t.err = ev.Err
+		t.errText = ev.Text
 	case parser.ParserEventDone:
 		t.finishReason = ev.FinishReason
 	}
@@ -176,8 +245,32 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 	go func() {
 		defer close(out)
 
-		for {
-			turn, err := a.runOnce(ctx, out)
+		if warn := a.sandbox.Warning(); warn != "" {
+			var aborted bool
+			a.sbWarnOnce.Do(func() {
+				if !common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: warn}) {
+					aborted = true
+				}
+			})
+			if aborted {
+				return
+			}
+		}
+
+		var lastSig string
+		repeatCount := 0
+		limit := a.maxSteps()
+
+		for step := 1; step <= limit; step++ {
+			if err := a.maybeCompact(ctx, out); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				common.TrySend[AgentEvent](ctx, out, AgentEventError{Error: err})
+				return
+			}
+
+			turn, err := a.runStepWithRecovery(ctx, out)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -191,12 +284,130 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				})
 				return
 			}
-			if !a.executeToolCalls(ctx, turn, out) {
+
+			sig := toolCallsSignature(turn.toolCalls)
+			if sig == lastSig {
+				repeatCount++
+			} else {
+				lastSig = sig
+				repeatCount = 1
+			}
+			if repeatCount >= maxDuplicateToolCalls {
+				common.TrySend[AgentEvent](ctx, out, AgentEventError{
+					Error: fmt.Errorf("agent stopped after repeating identical tool call %q %d times", turn.toolCalls[0].Name, repeatCount),
+				})
+				return
+			}
+
+			var extraNotes []string
+			if turn.err != "" {
+				extraNotes = append(extraNotes, fmt.Sprintf("[Warning: an additional tool call in your response failed to parse (%s) and was skipped]", turn.err))
+			}
+			if repeatCount == maxDuplicateToolCalls-1 {
+				extraNotes = append(extraNotes, "[Warning: you have issued the exact same tool call multiple times in a row. Inspect prior results and choose a different tool, arguments, or approach]")
+			}
+			if !a.executeToolCalls(ctx, turn, out, strings.Join(extraNotes, "\n")) {
 				return
 			}
 		}
+
+		common.TrySend[AgentEvent](ctx, out, AgentEventError{
+			Error: fmt.Errorf("agent stopped after reaching maximum steps (%d)", limit),
+		})
 	}()
 	return out, nil
+}
+
+func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEvent) (agentTurn, error) {
+	var transient []openai.ChatCompletionMessageParamUnion
+	parseRetries := 0
+	overflowRetried := false
+
+	for {
+		turn, err := a.runOnce(ctx, out, transient)
+		if err == nil {
+			return turn, nil
+		}
+		if ctx.Err() != nil {
+			return agentTurn{}, ctx.Err()
+		}
+
+		if !overflowRetried && isContextOverflowError(err) {
+			overflowRetried = true
+			common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
+				Message: "Context limit hit; shrinking context and retrying...",
+			})
+			a.memory.TightenEstimator(0.80)
+			_ = a.maybeCompact(ctx, out)
+			a.memory.ForceShrink()
+			continue
+		}
+
+		var parseErr *recoverableParseError
+		if errors.As(err, &parseErr) && parseRetries < maxParseRetries {
+			parseRetries++
+			common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
+				Message: fmt.Sprintf("Malformed tool call (%d/%d); requesting correction...", parseRetries, maxParseRetries),
+			})
+			snippet := parseErr.rawText
+			if len(snippet) > 800 {
+				snippet = snippet[:800] + "..."
+			}
+			transient = []openai.ChatCompletionMessageParamUnion{
+				openai.AssistantMessage(snippet),
+				openai.UserMessage(fmt.Sprintf(
+					"Your previous tool call failed to parse (%s). Re-emit a valid tool call with properly formatted arguments, or respond without a tool call.",
+					parseErr.reason,
+				)),
+			}
+			continue
+		}
+
+		return agentTurn{}, err
+	}
+}
+
+type recoverableParseError struct {
+	reason  string
+	rawText string
+}
+
+func (e *recoverableParseError) Error() string {
+	return fmt.Sprintf("tool call error: %s", e.reason)
+}
+
+func (a *AgentLoop) maybeCompact(ctx context.Context, out chan<- AgentEvent) error {
+	plan, needed := a.memory.NeedsCompaction()
+	if !needed {
+		return nil
+	}
+
+	common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
+		Message: "Compacting conversation context...",
+	})
+
+	temp := 0.1
+	sampling := toClientSamplingParams(a.model.Params)
+	sampling.Temperature = &temp
+
+	maxOut := compactionMaxTokens
+	if a.model.Context > 0 {
+		maxOut = min(compactionMaxTokens, max(512, a.model.Context/8))
+	}
+
+	rawSummary, _, err := a.client.Complete(ctx, a.model.Name, plan.Messages, maxOut, sampling)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	summary := stripReasoningTags(rawSummary)
+	if summary == "" {
+		return nil
+	}
+	return a.memory.ApplyCompaction(plan.CompactEnd, summary)
 }
 
 func toClientSamplingParams(p *config.AgentModelSamplingParams) client.SamplingParams {
@@ -215,13 +426,20 @@ func toClientSamplingParams(p *config.AgentModelSamplingParams) client.SamplingP
 	}
 }
 
-func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTurn, error) {
+func (a *AgentLoop) runOnce(
+	ctx context.Context,
+	out chan<- AgentEvent,
+	transient []openai.ChatCompletionMessageParamUnion,
+) (agentTurn, error) {
 	a.parser.Reset()
 	a.turnSeq++
 
 	messages, err := a.memory.Context()
 	if err != nil {
 		return agentTurn{}, err
+	}
+	if len(transient) > 0 {
+		messages = append(messages, transient...)
 	}
 
 	responseCh := a.client.Invoke(
@@ -233,9 +451,47 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTu
 	)
 
 	turn := agentTurn{turnSeq: a.turnSeq}
+
+	closeDanglingUI := func(reason string) bool {
+		if len(turn.openUICalls) == 0 {
+			return true
+		}
+		for _, key := range turn.openOrder {
+			call, ok := turn.openUICalls[key]
+			if !ok {
+				continue
+			}
+			delete(turn.openUICalls, key)
+			if !common.TrySend[AgentEvent](ctx, out, AgentEventToolResult{
+				Call: call,
+				Result: tools.ToolCallResult{
+					Content: "error: " + reason,
+					Error:   true,
+				},
+			}) {
+				return false
+			}
+		}
+		return true
+	}
+
 	emit := func(ev parser.Event) bool {
 		ev = turn.absorb(ev)
-		if ev.Type == parser.ParserEventDone {
+		switch ev.Type {
+		case parser.ParserEventDone:
+			return true
+		case parser.ParserEventToolCall:
+			turn.closeOpenUI(ev.ToolCall)
+		case parser.ParserEventToolCallError:
+			if openCall, ok := turn.closeOpenUI(ev.ToolCall); ok {
+				return common.TrySend[AgentEvent](ctx, out, AgentEventToolResult{
+					Call: openCall,
+					Result: tools.ToolCallResult{
+						Content: "error: " + ev.Err,
+						Error:   true,
+					},
+				})
+			}
 			return true
 		}
 		if aev := a.toAgentEvent(ev); aev != nil {
@@ -244,7 +500,7 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTu
 		return true
 	}
 
-	persistPartialOnError := func() {
+	persistCleanTextOnError := func() {
 		if turn.content.Len() > 0 {
 			_ = a.memory.AddAgentMessage(turn.content.String(), nil)
 		}
@@ -262,15 +518,31 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTu
 					}
 				}
 				if turn.finishReason == "length" && len(turn.toolCalls) > 0 {
-					persistPartialOnError()
+					closeDanglingUI("response truncated at token limit")
+					persistCleanTextOnError()
 					return agentTurn{}, fmt.Errorf("model response truncated (finish_reason: length); tool call arguments are incomplete")
 				}
 				if turn.finishReason == "length" && turn.content.Len() == 0 && len(turn.toolCalls) == 0 {
+					closeDanglingUI("response truncated at token limit")
 					return agentTurn{}, fmt.Errorf("model response truncated (finish_reason: length) before producing output")
 				}
-				if turn.err != "" {
-					persistPartialOnError()
-					return agentTurn{}, fmt.Errorf("tool call error: %s", turn.err)
+				if turn.err != "" && len(turn.toolCalls) == 0 {
+					closeDanglingUI(turn.err)
+					if turn.finishReason == "length" {
+						persistCleanTextOnError()
+						return agentTurn{}, fmt.Errorf("tool call truncated (finish_reason: length): %s", turn.err)
+					}
+					raw := turn.errText
+					if raw == "" {
+						raw = turn.content.String()
+					}
+					return agentTurn{}, &recoverableParseError{reason: turn.err, rawText: raw}
+				}
+				closeDanglingUI("tool call did not complete")
+				if turn.finishReason == "length" && turn.content.Len() > 0 {
+					common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
+						Message: "Model response reached token limit",
+					})
 				}
 				if err := a.memory.AddAgentMessage(turn.content.String(), toMemoryToolCalls(turn.toolCalls)); err != nil {
 					return agentTurn{}, err
@@ -281,7 +553,10 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTu
 				a.memory.UpdateUsage(*response.Usage)
 			}
 			if response.Error != nil {
-				persistPartialOnError()
+				closeDanglingUI(response.Error.Error())
+				if !isContextOverflowError(response.Error) {
+					persistCleanTextOnError()
+				}
 				return agentTurn{}, response.Error
 			}
 			for _, ev := range a.parser.Feed(response.Content) {
@@ -293,8 +568,8 @@ func (a *AgentLoop) runOnce(ctx context.Context, out chan<- AgentEvent) (agentTu
 	}
 }
 
-func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out chan<- AgentEvent) bool {
-	for _, tc := range turn.toolCalls {
+func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out chan<- AgentEvent, trailingNote string) bool {
+	for i, tc := range turn.toolCalls {
 		select {
 		case <-ctx.Done():
 			return false
@@ -319,7 +594,15 @@ func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out ch
 		})) {
 			return false
 		}
-		if err := a.memory.AddToolMessage(tc.ID, result.Content); err != nil {
+
+		memContent := result.Content
+		if i == len(turn.toolCalls)-1 && trailingNote != "" {
+			if memContent != "" {
+				memContent += "\n"
+			}
+			memContent += trailingNote
+		}
+		if err := a.memory.AddToolMessage(tc.ID, memContent); err != nil {
 			common.TrySend(ctx, out, AgentEvent(AgentEventError{Error: err}))
 			return false
 		}
@@ -330,7 +613,7 @@ func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out ch
 func (a *AgentLoop) callTool(ctx context.Context, tc parser.ToolCall) (tools.ToolCallResult, error) {
 	t, ok := a.tools.Get(tc.Name)
 	if !ok {
-		return tools.ToolCallResult{}, fmt.Errorf("unknown tool %q", tc.Name)
+		return tools.ToolCallResult{}, fmt.Errorf("error: unknown tool %q", tc.Name)
 	}
 
 	rawArgs := strings.TrimSpace(tc.Arguments)
@@ -409,6 +692,57 @@ func coerceArgsForSchema(rawArgs string, schema map[string]any) string {
 	return string(b)
 }
 
+func toolCallsSignature(calls []parser.ToolCall) string {
+	var b strings.Builder
+	for i, tc := range calls {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		b.WriteString(tc.Name)
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(tc.Arguments))
+	}
+	return b.String()
+}
+
+func isContextOverflowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *openai.Error
+	if errors.As(err, &apiErr) && apiErr.StatusCode == 400 {
+		msg := strings.ToLower(apiErr.Error())
+		return strings.Contains(msg, "context") ||
+			strings.Contains(msg, "token") ||
+			strings.Contains(msg, "n_ctx") ||
+			strings.Contains(msg, "length") ||
+			strings.Contains(msg, "too long")
+	}
+	return false
+}
+
+func stripReasoningTags(s string) string {
+	for _, pair := range [2][2]string{
+		{"<think>", "</think>"},
+		{"<thought>", "</thought>"},
+	} {
+		for {
+			start := strings.Index(s, pair[0])
+			if start < 0 {
+				break
+			}
+			endRel := strings.Index(s[start+len(pair[0]):], pair[1])
+			if endRel < 0 {
+				s = s[:start]
+				break
+			}
+			end := start + len(pair[0]) + endRel + len(pair[1])
+			s = s[:start] + s[end:]
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
 func toMemoryToolCalls(calls []parser.ToolCall) []memory.ToolCall {
 	if len(calls) == 0 {
 		return nil
@@ -444,14 +778,6 @@ func (a *AgentLoop) toAgentEvent(ev parser.Event) AgentEvent {
 			Delta:      ev.ToolCall.Arguments,
 			TokenCount: a.memory.EstimateString(ev.ToolCall.Arguments),
 		}
-	case parser.ParserEventToolCallError:
-		if ev.Text != "" {
-			return AgentEventResponseChunk{
-				Chunk:      ev.Text,
-				TokenCount: a.memory.EstimateString(ev.Text),
-			}
-		}
-		return nil
 	default:
 		return nil
 	}

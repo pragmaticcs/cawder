@@ -2,7 +2,6 @@ package memory
 
 import (
 	"fmt"
-	"unicode/utf8"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/packages/param"
@@ -19,10 +18,12 @@ const (
 )
 
 type Message struct {
-	Role       Role       `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	Role           Role       `json:"role"`
+	Content        string     `json:"content,omitempty"`
+	ToolCallID     string     `json:"tool_call_id,omitempty"`
+	ToolCalls      []ToolCall `json:"tool_calls,omitempty"`
+	Compaction     bool       `json:"compaction,omitempty"`
+	CompactedCount int        `json:"compacted_count,omitempty"`
 }
 
 type ToolCall struct {
@@ -110,11 +111,12 @@ func FromOpenAI(u openai.ChatCompletionMessageParamUnion) (Message, error) {
 	}
 }
 
+// CharCount returns the approximate UTF-8 byte footprint of a message,
+// matching tool-schema byte sizing and accounting for template framing.
 func (m Message) CharCount() int {
-	// overhead for message framing (~16 chars)
-	count := 16 + utf8.RuneCountInString(m.Content) + utf8.RuneCountInString(m.ToolCallID)
+	count := 24 + len(m.Content) + len(m.ToolCallID)
 	for _, tc := range m.ToolCalls {
-		count += utf8.RuneCountInString(tc.ID) + utf8.RuneCountInString(tc.Name) + utf8.RuneCountInString(tc.Arguments)
+		count += 32 + len(tc.ID) + len(tc.Name) + len(tc.Arguments)
 	}
 	return count
 }

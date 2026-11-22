@@ -116,6 +116,53 @@ func (b *jsonBalanceScanner) feed(s string, captureBaseLen int) int {
 	return -1
 }
 
+// feedScan tracks string/brace state across one or more top-level JSON values
+// without stopping at the first balanced closing delimiter.
+func (b *jsonBalanceScanner) feedScan(s string) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if b.inStr {
+			switch {
+			case b.escape:
+				b.escape = false
+			case c == '\\':
+				b.escape = true
+			case c == '"':
+				b.inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if b.started {
+				b.inStr = true
+			}
+		case '{':
+			b.started = true
+			b.stack = append(b.stack, '}')
+		case '[':
+			b.started = true
+			b.stack = append(b.stack, ']')
+		case '}', ']':
+			if len(b.stack) > 0 {
+				if b.stack[len(b.stack)-1] == c {
+					b.stack = b.stack[:len(b.stack)-1]
+				} else {
+					for k := len(b.stack) - 1; k >= 0; k-- {
+						if b.stack[k] == c {
+							b.stack = b.stack[:k]
+							break
+						}
+					}
+				}
+				if len(b.stack) == 0 {
+					b.started = false
+				}
+			}
+		}
+	}
+}
+
 type ToolCallDeltaRaw struct {
 	Index     int64
 	ID        string
@@ -129,6 +176,15 @@ const (
 	stateScanning scanState = iota
 	stateCapturing
 	stateThinking
+)
+
+type captureMode int
+
+const (
+	captureUnknown captureMode = iota
+	captureJSON
+	captureXML
+	captureRaw
 )
 
 type nativeCall struct {
@@ -151,10 +207,19 @@ type Parser struct {
 	state            scanState
 	pending          string
 	sawNonWSContent  bool
+	atLineStart      bool
+	seenLineNonSpace bool
+	inCodeFence      bool
+	fenceLead        string
+	justClosedThink  bool
 	thinkEnd         string
 	activeConv       *Convention
 	capture          strings.Builder
 	captureScanned   int
+	captureMinClose  int
+	captureMode      captureMode
+	captureBal       jsonBalanceScanner
+	captureScanPos   int
 	balancer         jsonBalanceScanner
 	textSeq          int
 	textStartEmitted bool
@@ -186,6 +251,7 @@ func NewParser(conventions ...Convention) *Parser {
 	return &Parser{
 		conventions:     filtered,
 		MaxCaptureBytes: DefaultMaxCaptureBytes,
+		atLineStart:     true,
 		nativeByIdx:     make(map[int64]*nativeCall),
 		nativeIDOwners:  make(map[string]int),
 		usedNative:      make(map[int]bool),
@@ -198,6 +264,7 @@ func (p *Parser) Reset() {
 	*p = Parser{
 		conventions:     convs,
 		MaxCaptureBytes: maxBytes,
+		atLineStart:     true,
 		nativeByIdx:     make(map[int64]*nativeCall),
 		nativeIDOwners:  make(map[string]int),
 		usedNative:      make(map[int]bool),
@@ -297,19 +364,100 @@ func (p *Parser) Finalize() []Event {
 	return p.finalizeTurn(p.finishReason)
 }
 
-func matchThinkOpener(rest string) (startLen int, endTag string, partial bool) {
-	for _, pair := range [2][2]string{
-		{thinkStartTag, thinkEndTag},
-		{thoughtStartTag, thoughtEndTag},
-	} {
-		if strings.HasPrefix(rest, pair[0]) {
-			return len(pair[0]), pair[1], false
+type textLineCursor struct {
+	sawNonWS    bool
+	atLineStart bool
+	seenNonWS   bool
+	inCodeFence bool
+	fenceLead   string
+}
+
+func (c *textLineCursor) advanceByte(b byte) {
+	switch b {
+	case '\n':
+		c.atLineStart = true
+		c.seenNonWS = false
+		c.fenceLead = ""
+	case '\r':
+	case ' ', '\t':
+		if c.seenNonWS {
+			c.atLineStart = false
 		}
-		if len(rest) < len(pair[0]) && strings.HasPrefix(pair[0], rest) {
-			partial = true
+	default:
+		c.sawNonWS = true
+		c.atLineStart = false
+		if !c.seenNonWS {
+			if b == '`' || b == '~' {
+				if c.fenceLead == "" || c.fenceLead[0] == b {
+					c.fenceLead += string(b)
+					if len(c.fenceLead) == 3 {
+						c.inCodeFence = !c.inCodeFence
+						c.seenNonWS = true
+						c.fenceLead = ""
+					}
+					return
+				}
+			}
+			c.seenNonWS = true
+			c.fenceLead = ""
 		}
 	}
-	return 0, "", partial
+}
+
+func (p *Parser) lineCursor() textLineCursor {
+	return textLineCursor{
+		sawNonWS:    p.sawNonWSContent,
+		atLineStart: p.atLineStart,
+		seenNonWS:   p.seenLineNonSpace,
+		inCodeFence: p.inCodeFence,
+		fenceLead:   p.fenceLead,
+	}
+}
+
+func (p *Parser) saveLineCursor(c textLineCursor) {
+	p.sawNonWSContent = c.sawNonWS
+	p.atLineStart = c.atLineStart
+	p.seenLineNonSpace = c.seenNonWS
+	p.inCodeFence = c.inCodeFence
+	p.fenceLead = c.fenceLead
+}
+
+func (p *Parser) emitFlushedText(events []Event, text string) []Event {
+	if text == "" {
+		return events
+	}
+	cur := p.lineCursor()
+	for i := 0; i < len(text); i++ {
+		cur.advanceByte(text[i])
+	}
+	p.saveLineCursor(cur)
+	if strings.TrimSpace(text) != "" {
+		p.justClosedThink = false
+	}
+	return append(events, Event{Type: ParserEventText, Text: text})
+}
+
+func (p *Parser) findThinkOpener(buf string) (idx, startLen int, endTag string) {
+	cur := p.lineCursor()
+	justClosed := p.justClosedThink
+
+	for i := 0; i < len(buf); i++ {
+		canMatch := !cur.inCodeFence && (!cur.sawNonWS || cur.atLineStart || justClosed)
+		if canMatch && buf[i] == '<' {
+			rest := buf[i:]
+			if strings.HasPrefix(rest, thinkStartTag) {
+				return i, len(thinkStartTag), thinkEndTag
+			}
+			if strings.HasPrefix(rest, thoughtStartTag) {
+				return i, len(thoughtStartTag), thoughtEndTag
+			}
+		}
+		cur.advanceByte(buf[i])
+		if buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n' {
+			justClosed = false
+		}
+	}
+	return -1, 0, ""
 }
 
 func (p *Parser) scanText(s string) []Event {
@@ -325,6 +473,7 @@ func (p *Parser) scanText(s string) []Event {
 				s = p.pending[idx+len(p.thinkEnd):]
 				p.pending = ""
 				p.thinkEnd = ""
+				p.justClosedThink = true
 				p.state = stateScanning
 				continue
 			}
@@ -340,46 +489,36 @@ func (p *Parser) scanText(s string) []Event {
 			p.pending += s
 			s = ""
 
-			if !p.sawNonWSContent {
-				wsEnd := skipWS(p.pending, 0)
-				if wsEnd < len(p.pending) {
-					rest := p.pending[wsEnd:]
-					startLen, endTag, partial := matchThinkOpener(rest)
-					if startLen > 0 {
-						if wsEnd > 0 {
-							events = append(events, Event{Type: ParserEventText, Text: p.pending[:wsEnd]})
-						}
-						s = rest[startLen:]
-						p.pending = ""
-						p.thinkEnd = endTag
-						p.state = stateThinking
-						continue
-					}
-					if partial {
-						if wsEnd > 0 {
-							events = append(events, Event{Type: ParserEventText, Text: p.pending[:wsEnd]})
-							p.pending = rest
-						}
-						continue
-					}
+			thinkIdx, thinkLen, thinkEnd := p.findThinkOpener(p.pending)
+			startIdx, conv := p.findEarliestStart(p.pending)
+
+			if thinkIdx >= 0 && (conv == nil || thinkIdx < startIdx) {
+				if thinkIdx > 0 {
+					events = p.emitFlushedText(events, p.pending[:thinkIdx])
 				}
+				s = p.pending[thinkIdx+thinkLen:]
+				p.pending = ""
+				p.thinkEnd = thinkEnd
+				p.justClosedThink = false
+				p.state = stateThinking
+				continue
 			}
 
-			startIdx, conv := p.findEarliestStart(p.pending)
 			if conv != nil {
 				if startIdx > 0 {
-					prefix := p.pending[:startIdx]
-					if strings.TrimSpace(prefix) != "" {
-						p.sawNonWSContent = true
-					}
-					events = append(events, Event{Type: ParserEventText, Text: prefix})
+					events = p.emitFlushedText(events, p.pending[:startIdx])
 				}
 				s = p.pending[startIdx+len(conv.Start):]
 				p.pending = ""
+				p.justClosedThink = false
 				p.state = stateCapturing
 				p.activeConv = conv
 				p.capture.Reset()
 				p.captureScanned = 0
+				p.captureMinClose = 0
+				p.captureMode = captureUnknown
+				p.captureBal.reset()
+				p.captureScanPos = 0
 				p.balancer.reset()
 				p.textStartEmitted = false
 				p.textStartName = ""
@@ -390,10 +529,7 @@ func (p *Parser) scanText(s string) []Event {
 
 			holdBack := p.longestPendingMarkerPrefix()
 			if flush := p.pending[:len(p.pending)-holdBack]; flush != "" {
-				if strings.TrimSpace(flush) != "" {
-					p.sawNonWSContent = true
-				}
-				events = append(events, Event{Type: ParserEventText, Text: flush})
+				events = p.emitFlushedText(events, flush)
 			}
 			p.pending = p.pending[len(p.pending)-holdBack:]
 			continue
@@ -404,33 +540,53 @@ func (p *Parser) scanText(s string) []Event {
 			p.capture.WriteString(s)
 			s = ""
 			captured := p.capture.String()
-			searchFrom := max(0, p.captureScanned-len(conv.End)+1)
-			if idx := strings.Index(captured[searchFrom:], conv.End); idx >= 0 {
+			searchFrom := max(p.captureMinClose, max(0, p.captureScanned-len(conv.End)+1))
+
+			closed := false
+			for searchFrom < len(captured) {
+				idx := strings.Index(captured[searchFrom:], conv.End)
+				if idx < 0 {
+					break
+				}
 				closeAt := searchFrom + idx
-				body, leftover := captured[:closeAt], captured[closeAt+len(conv.End):]
-				if p.textStartEmitted && p.textStartName == "" {
-					if name, ok := detectStreamingToolName(conv, body); ok {
-						p.textStartName = name
+				if p.canCloseCapture(conv, captured, closeAt) {
+					body, leftover := captured[:closeAt], captured[closeAt+len(conv.End):]
+					if p.textStartEmitted && p.textStartName == "" {
+						if name, ok := detectStreamingToolName(conv, body); ok {
+							p.textStartName = name
+						}
 					}
+					if p.textStartEmitted && closeAt > p.textDeltaSent {
+						events = append(events, Event{
+							Type: ParserEventToolCallDelta,
+							ToolCall: ToolCall{
+								Index:      p.textSeq,
+								ID:         p.textStartID,
+								Name:       p.textStartName,
+								Arguments:  body[p.textDeltaSent:],
+								Source:     SourceText,
+								Convention: conv.Name,
+							},
+						})
+						p.textDeltaSent = closeAt
+					}
+					events = append(events, p.closeCapture(conv, body)...)
+					s = leftover
+					closed = true
+					break
 				}
-				if p.textStartEmitted && closeAt > p.textDeltaSent {
-					events = append(events, Event{
-						Type: ParserEventToolCallDelta,
-						ToolCall: ToolCall{
-							Index:      p.textSeq,
-							ID:         p.textStartID,
-							Name:       p.textStartName,
-							Arguments:  body[p.textDeltaSent:],
-							Source:     SourceText,
-							Convention: conv.Name,
-						},
-					})
-					p.textDeltaSent = closeAt
+				nextPos := closeAt + len(conv.End)
+				if p.captureMode == captureJSON && nextPos > p.captureScanPos {
+					p.captureBal.feedScan(captured[p.captureScanPos:nextPos])
+					p.captureScanPos = nextPos
 				}
-				events = append(events, p.closeCapture(conv, body)...)
-				s = leftover
+				p.captureMinClose = nextPos
+				searchFrom = nextPos
+			}
+			if closed {
 				continue
 			}
+
 			p.captureScanned = len(captured)
 			if len(captured) > p.MaxCaptureBytes {
 				events = append(events, p.abortCapture(""))
@@ -502,6 +658,72 @@ func (p *Parser) scanText(s string) []Event {
 	return events
 }
 
+func (p *Parser) canCloseCapture(conv *Convention, captured string, closeAt int) bool {
+	if p.captureMode == captureUnknown {
+		mode, scanStart := detectCaptureMode(conv, captured[:closeAt])
+		p.captureMode = mode
+		p.captureScanPos = scanStart
+	}
+
+	switch p.captureMode {
+	case captureJSON:
+		if closeAt > p.captureScanPos {
+			p.captureBal.feedScan(captured[p.captureScanPos:closeAt])
+			p.captureScanPos = closeAt
+		}
+		return !p.captureBal.inStr && len(p.captureBal.stack) == 0
+	case captureXML:
+		return !xmlInsideOpenParam(captured[:closeAt])
+	default:
+		return true
+	}
+}
+
+func detectCaptureMode(conv *Convention, prefix string) (captureMode, int) {
+	if conv.Name == "qwen3_xml" {
+		return captureXML, 0
+	}
+	i := skipWS(prefix, 0)
+	if i >= len(prefix) {
+		return captureUnknown, 0
+	}
+	if strings.HasPrefix(prefix[i:], "```") {
+		nl := strings.IndexByte(prefix[i:], '\n')
+		if nl < 0 {
+			return captureUnknown, 0
+		}
+		i = skipWS(prefix, i+nl+1)
+		if i >= len(prefix) {
+			return captureUnknown, 0
+		}
+	}
+	switch prefix[i] {
+	case '{', '[':
+		return captureJSON, i
+	case '<':
+		rest := prefix[i:]
+		if strings.HasPrefix(rest, "<function=") {
+			return captureXML, i
+		}
+		if len(rest) < len("<function=") && strings.HasPrefix("<function=", rest) {
+			return captureUnknown, 0
+		}
+	}
+	return captureRaw, i
+}
+
+func xmlInsideOpenParam(prefix string) bool {
+	lastParam := strings.LastIndex(prefix, "<parameter=")
+	if lastParam < 0 {
+		return false
+	}
+	gt := strings.IndexByte(prefix[lastParam:], '>')
+	if gt < 0 {
+		return true
+	}
+	return !strings.Contains(prefix[lastParam+gt+1:], "</parameter>")
+}
+
 func (p *Parser) emitStreamingTextToolEvents(conv *Convention, captured string) []Event {
 	var events []Event
 
@@ -567,6 +789,10 @@ func (p *Parser) resetCaptureState() {
 	p.activeConv = nil
 	p.capture.Reset()
 	p.captureScanned = 0
+	p.captureMinClose = 0
+	p.captureMode = captureUnknown
+	p.captureBal.reset()
+	p.captureScanPos = 0
 	p.balancer.reset()
 	p.textStartEmitted = false
 	p.textStartName = ""
@@ -577,16 +803,29 @@ func (p *Parser) resetCaptureState() {
 func (p *Parser) abortCapture(customErr string) Event {
 	conv := p.activeConv
 	text := conv.Start + p.capture.String()
+	seq := p.textSeq
+	started := p.textStartEmitted
+	id := p.textStartID
+	name := p.textStartName
 	p.resetCaptureState()
+	if started {
+		p.textSeq++
+	}
 	if customErr == "" {
 		customErr = fmt.Sprintf("parser: %q capture exceeded %d bytes with no closing marker found",
 			conv.Name, p.MaxCaptureBytes)
 	}
 	return Event{
-		Type:     ParserEventToolCallError,
-		Text:     text,
-		Err:      customErr,
-		ToolCall: ToolCall{Convention: conv.Name, Source: SourceText},
+		Type: ParserEventToolCallError,
+		Text: text,
+		Err:  customErr,
+		ToolCall: ToolCall{
+			Index:      seq,
+			ID:         id,
+			Name:       name,
+			Convention: conv.Name,
+			Source:     SourceText,
+		},
 	}
 }
 
@@ -626,12 +865,21 @@ func (p *Parser) longestPendingMarkerPrefix() int {
 			holdBack = n
 		}
 	}
+	if !p.inCodeFence {
+		for _, tag := range [2]string{thinkStartTag, thoughtStartTag} {
+			if n := longestStartPrefixSuffix(p.pending, tag); n > holdBack {
+				holdBack = n
+			}
+		}
+	}
 	return holdBack
 }
 
 func (p *Parser) closeCapture(conv *Convention, body string) []Event {
 	alreadyStarted := p.textStartEmitted
+	startSeq := p.textSeq
 	startID := p.textStartID
+	startName := p.textStartName
 	p.resetCaptureState()
 
 	parseInput := body
@@ -643,11 +891,20 @@ func (p *Parser) closeCapture(conv *Convention, body string) []Event {
 		err = fmt.Errorf("parser: %q body contained no tool calls", conv.Name)
 	}
 	if err != nil {
+		if alreadyStarted {
+			p.textSeq++
+		}
 		return []Event{{
-			Type:     ParserEventToolCallError,
-			Text:     conv.Start + body + conv.End,
-			Err:      err.Error(),
-			ToolCall: ToolCall{Convention: conv.Name, Source: SourceText},
+			Type: ParserEventToolCallError,
+			Text: conv.Start + body + conv.End,
+			Err:  err.Error(),
+			ToolCall: ToolCall{
+				Index:      startSeq,
+				ID:         startID,
+				Name:       startName,
+				Convention: conv.Name,
+				Source:     SourceText,
+			},
 		}}
 	}
 
@@ -889,6 +1146,17 @@ func (p *Parser) flushActiveCapture() []Event {
 	conv := p.activeConv
 	rawBody := p.capture.String()
 
+	// If a closing marker appeared earlier in the buffer (e.g. skipped because JSON
+	// was malformed/unclosed) and the stream ended with trailing prose after it,
+	// isolate the error to the capture block and flush the trailing text cleanly.
+	var trailing string
+	if conv.End != "" {
+		if lastEnd := strings.LastIndex(rawBody, conv.End); lastEnd >= 0 {
+			trailing = rawBody[lastEnd+len(conv.End):]
+			rawBody = rawBody[:lastEnd]
+		}
+	}
+
 	if p.finishReason != "length" && conv.End != "" {
 		parseInput := strings.TrimSpace(rawBody)
 		if conv.Name == "qwen3_xml" {
@@ -936,17 +1204,41 @@ func (p *Parser) flushActiveCapture() []Event {
 				}
 				events = append(events, Event{Type: ParserEventToolCall, ToolCall: tc})
 			}
+			if trailing != "" {
+				events = p.emitFlushedText(events, trailing)
+			}
 			return events
 		}
 	}
 
+	started := p.textStartEmitted
+	seq := p.textSeq
+	id := p.textStartID
+	name := p.textStartName
 	p.resetCaptureState()
-	return []Event{{
-		Type:     ParserEventToolCallError,
-		Text:     conv.Start + rawBody,
-		Err:      fmt.Sprintf("parser: stream ended mid %q tool call", conv.Name),
-		ToolCall: ToolCall{Convention: conv.Name, Source: SourceText},
+	if started {
+		p.textSeq++
+	}
+	errText := conv.Start + rawBody
+	if trailing != "" {
+		errText += conv.End
+	}
+	events := []Event{{
+		Type: ParserEventToolCallError,
+		Text: errText,
+		Err:  fmt.Sprintf("parser: stream ended mid %q tool call", conv.Name),
+		ToolCall: ToolCall{
+			Index:      seq,
+			ID:         id,
+			Name:       name,
+			Convention: conv.Name,
+			Source:     SourceText,
+		},
 	}}
+	if trailing != "" {
+		events = p.emitFlushedText(events, trailing)
+	}
+	return events
 }
 
 func (p *Parser) flushIncomplete() []Event {
@@ -963,7 +1255,7 @@ func (p *Parser) flushIncomplete() []Event {
 		p.state = stateScanning
 	}
 	if p.pending != "" {
-		events = append(events, Event{Type: ParserEventText, Text: p.pending})
+		events = p.emitFlushedText(events, p.pending)
 		p.pending = ""
 	}
 	return events

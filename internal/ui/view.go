@@ -51,9 +51,14 @@ func getGreeting() string {
 }
 
 func (m Model) headerView(innerW int) string {
-	badge := styles.HeaderStyle.MarginBottom(0).Render(
-		fmt.Sprintf("Cawder says '%s'", getGreeting()),
-	)
+	var badge string
+	if m.responding {
+		badge = styles.HeaderStyle.MarginBottom(0).Render("Cawder is working...")
+	} else {
+		badge = styles.HeaderStyle.MarginBottom(0).Render(
+			fmt.Sprintf("Cawder says '%s'", getGreeting()),
+		)
+	}
 
 	topRow := badge
 	if path := shortenHome(m.cwd); path != "" {
@@ -106,12 +111,19 @@ func (m Model) footerView(innerW int) string {
 
 	var statusLine string
 	if m.responding {
+		label := "generating..."
+		if m.statusMsg != "" {
+			label = m.statusMsg
+		}
 		timeStr := fmt.Sprintf("%.1fs", m.elapsed.Seconds())
-		statusText = fmt.Sprintf("generating... (%s)  •  %s", timeStr, statusText)
+		statusText = fmt.Sprintf("%s (%s)  •  %s", label, timeStr, statusText)
 		spinnerView := m.spinner.View() + " "
 		statusText = truncateRunes(statusText, max(innerW-lipgloss.Width(spinnerView), 1))
 		statusLine = spinnerView + styles.StatusStyle.Render(statusText)
 	} else {
+		if m.statusMsg != "" {
+			statusText = fmt.Sprintf("%s  •  %s", statusText, m.statusMsg)
+		}
 		statusText = truncateRunes(statusText, max(innerW, 1))
 		statusLine = styles.StatusStyle.Render(statusText)
 	}
