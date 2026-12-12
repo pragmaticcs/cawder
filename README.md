@@ -4,7 +4,7 @@
 
 ---
 <div align="center">
-<h3>Cawder is a minimal coding agent harness designed for work with local models.<h4>
+<h3>Cawder is a minimal coding agent harness designed for work with local models.</h3>
 </div>
 
 <div align="center">
@@ -17,7 +17,7 @@
 
 - **Agent Capabilities**: provides the model with unsandboxed tools for reading, writing, editing files and command execution.
 - **Plug and Play Design**: supports most LLM inference engines that expose an OpenAI-compatible API, allowing for use with both local and cloud models. 
-- **Simple Configuration**: uses one `conf.toml` file for specifying models along with servers, context window and API keys.
+- **Simple Configuration**: uses one `conf.toml` file in the `.cawder` directory for specifying models, servers, context window, API keys, and sandbox settings.
 - **Familiar UI**: features a minimal TUI optimized for speed providing the features that you actually need: markdown rendering, model selection menu, resuming sessions.  
 - **Built for Speed**: implemented in Go to leverage its concurrency capabilities and efficient I/O operations.
 - **Minimal Dependencies**: utilizes the popular [Bubble Tea](https://github.com/charmbracelet/bubbletea) TUI framework and the official [OpenAI Go API Library](https://github.com/openai/openai-go). 
@@ -55,7 +55,7 @@ Using the harness with a local model requires OpenAI-compatible server running o
 
 ## Configuration
 
-Add or remove model profiles by editing the `conf.toml` file in the `.cawder` directory:
+Add or remove model profiles and configure sandbox/sampling parameters by editing the `conf.toml` file in the `.cawder` directory:
 
 ```toml
 selected = "qwen" # default model profile
@@ -66,11 +66,32 @@ selected = "qwen" # default model profile
         url = "http://127.0.0.1:8888/v1" # API base URL
         key = "API_KEY" # API key (leave as empty "" when the inference server does not require authentication)
         context = 32000 # maximum context window Cawder assumes
+        
+        [models.qwen.params]
+            temperature = 0.6
+            top_p = 0.95
+            top_k = 20
+            min_p = 0.0
+            repetition_penalty = 1.0
+            presence_penalty = 0.0
+            frequency_penalty = 0.0
+            extra = {} # Additional model-specific parameters
+
     [models.mistral]
         name = "mistral-medium-3-5"
         url = "https://api.mistral.ai/v1"
         key = "API_KEY"
         context = 256000
+        # Use default sampling parameters if omitted
+
+[sandbox]
+    mode = "strict" # Controls execution environment (e.g., "strict", "permissive")
+    network = false # Allow network access from the agent
+    auto_toolchains = true # Automatically enable/disable available toolchains
+    protect_git_hooks = true # Protects against malicious Git hook execution
+    ro_paths = ["./data"] # List of paths the agent can only read
+    rw_paths = ["./output"] # List of paths the agent can read and write
+    pass_env = ["MY_SECRET_VAR"] # Environment variables to pass to the agent process
 ```
 
 > **NOTE**: This won't automatically download the model for you. The model has to be loaded in the inference engine of your choice before you can use it in the harness. Configuration is only needed so that the harness knows how to communicate correctly with the API.
