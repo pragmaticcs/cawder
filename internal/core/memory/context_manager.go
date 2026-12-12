@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ type ContextManager struct {
 	session        *Session
 	tools          *tools.Registry
 	toolSchemaByte int
+	toolSchemaVer  uint64
 
 	maxTokens          int64
 	reservedTokenCount int64
@@ -67,12 +69,18 @@ func NewContextManager(system string, maxTokens int, session *Session, registry 
 		}
 	}
 
+	var schemaVer uint64
+	if registry != nil {
+		schemaVer = registry.Version()
+	}
+
 	return &ContextManager{
 		history:            msgs,
 		system:             Message{Role: RoleSystem, Content: system},
 		session:            session,
 		tools:              registry,
 		toolSchemaByte:     computeToolSchemaBytes(registry),
+		toolSchemaVer:      schemaVer,
 		maxTokens:          int64(maxTokens),
 		reservedTokenCount: ReservedBuffer,
 		maskBefore:         activeStart,
@@ -94,6 +102,16 @@ func computeToolSchemaBytes(registry *tools.Registry) int {
 		return 0
 	}
 	return len(b)
+}
+
+func (m *ContextManager) refreshToolSchemaLocked() {
+	if m.tools == nil {
+		return
+	}
+	if ver := m.tools.Version(); ver != m.toolSchemaVer {
+		m.toolSchemaByte = computeToolSchemaBytes(m.tools)
+		m.toolSchemaVer = ver
+	}
 }
 
 func (m *ContextManager) SetMaxTokens(maxTokens int) {
@@ -260,6 +278,8 @@ func (m *ContextManager) estimatePromptTokensLocked(msgs []Message) int {
 func (m *ContextManager) NeedsCompaction() (CompactionPlan, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	m.refreshToolSchemaLocked()
 
 	budget := m.effectiveBudgetLocked()
 	if budget <= 0 {
@@ -463,6 +483,8 @@ func (m *ContextManager) Context() ([]openai.ChatCompletionMessageParamUnion, er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.refreshToolSchemaLocked()
+
 	ctx, err := m.assembleContextLocked()
 	if err != nil {
 		return nil, err
@@ -641,6 +663,11 @@ func formatCallTarget(tc ToolCall) string {
 				return fmt.Sprintf("%s(%s=%q)", tc.Name, key, truncateUTF8(s, 48))
 			}
 		}
+		for _, key := range slices.Sorted(maps.Keys(obj)) {
+			if s, ok := obj[key].(string); ok && s != "" {
+				return fmt.Sprintf("%s(%s=%q)", tc.Name, key, truncateUTF8(s, 48))
+			}
+		}
 	}
 	return tc.Name
 }
@@ -689,9 +716,10 @@ func headTailTruncate(s string, maxBytes int) string {
 }
 
 func (m *ContextManager) GetTokenCount() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
+	m.refreshToolSchemaLocked()
 	activeIdxs, exchanges := m.activeExchangesLocked()
 	msgs := m.buildPromptLocked(activeIdxs, exchanges, 0, m.maskBefore)
 	return m.estimatePromptTokensLocked(msgs)

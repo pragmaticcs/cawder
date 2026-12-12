@@ -1,12 +1,15 @@
 package memory
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -48,10 +51,79 @@ type SessionManager struct {
 }
 
 func NewSessionManager(dir string) (*SessionManager, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create sessions dir: %w", err)
 	}
 	return &SessionManager{dir: dir}, nil
+}
+
+// NewProjectSessionManager stores sessions per canonical project path inside the
+// user's data directory (~/.local/share/<app>/sessions/<repo>-<hash>) so switching
+// repos never pollutes git working trees.
+func NewProjectSessionManager(dirName, workDir string) (*SessionManager, error) {
+	dir, err := ProjectSessionDir(dirName, workDir)
+	if err != nil {
+		return nil, err
+	}
+	return NewSessionManager(dir)
+}
+
+func ProjectSessionDir(dirName, workDir string) (string, error) {
+	dataDir, err := userAppDataDir(dirName)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(workDir)
+	if err != nil {
+		abs = filepath.Clean(workDir)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
+
+	sum := sha256.Sum256([]byte(abs))
+	slug := sanitizeSessionSlug(filepath.Base(abs)) + "-" + hex.EncodeToString(sum[:6])
+	return filepath.Join(dataDir, "sessions", slug), nil
+}
+
+func userAppDataDir(dirName string) (string, error) {
+	app := strings.TrimPrefix(filepath.Base(filepath.Clean(dirName)), ".")
+	if app == "" || app == "." {
+		app = "cawder"
+	}
+
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" && filepath.IsAbs(xdg) {
+			return filepath.Join(xdg, app), nil
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".local", "share", app), nil
+		}
+	}
+
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, app), nil
+}
+
+func sanitizeSessionSlug(base string) string {
+	var b strings.Builder
+	for i := 0; i < len(base) && b.Len() < 32; i++ {
+		c := base[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	s := strings.Trim(b.String(), "._")
+	if s == "" {
+		return "project"
+	}
+	return s
 }
 
 func (sm *SessionManager) List() ([]SessionMeta, error) {

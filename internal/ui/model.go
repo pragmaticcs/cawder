@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/help"
@@ -14,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/pragmaticcs/cawder/internal/core"
 	"github.com/pragmaticcs/cawder/internal/core/config"
+	mcpclient "github.com/pragmaticcs/cawder/internal/core/mcp"
 	"github.com/pragmaticcs/cawder/internal/core/memory"
 	"github.com/pragmaticcs/cawder/internal/ui/components/chat"
 	"github.com/pragmaticcs/cawder/internal/ui/components/input"
@@ -27,6 +29,8 @@ const (
 	TUIModeChat TUIMode = iota
 	TUIModeSessionSelect
 	TUIModeModelSelect
+	TUIModeMCPList
+	TUIModeConfirm
 )
 
 type Model struct {
@@ -37,6 +41,14 @@ type Model struct {
 	runID         uint64
 	config        config.AgentConfig
 	selectedModel config.AgentModel
+
+	// MCP
+	mcp          *mcpclient.Manager
+	bridge       *approvalBridge
+	confirm      *confirmState
+	confirmQueue []approvalRequest
+	mcpSummary   string
+	mcpPicker    picker.Model[mcpclient.ServerStatus]
 
 	// Session
 	sessions *memory.SessionManager
@@ -87,21 +99,49 @@ func New(c config.AgentConfig, s *memory.SessionManager) (Model, error) {
 		cwd = real
 	}
 
+	bridge := newApprovalBridge()
+	mcpMgr := mcpclient.NewManager(cwd, c.MCP)
+	mcpMgr.SetApprover(bridge.Approve)
+
+	mode := TUIModeChat
+	var initialConfirm *confirmState
+	if len(c.UntrustedMCPServers) > 0 {
+		mode = TUIModeConfirm
+		initialConfirm = newProjectMCPConfirm(c.UntrustedMCPServers, c.RawProjectMCP)
+	}
+
+	var initialStatus string
+	if len(c.IgnoredProjectFields) > 0 {
+		initialStatus = fmt.Sprintf(
+			"ignored repo config [%s]; configure in global config",
+			strings.Join(c.IgnoredProjectFields, ", "),
+		)
+	}
+
 	return Model{
 		sessions:      s,
 		config:        c,
 		selectedModel: selectedModel,
+		mcp:           mcpMgr,
+		bridge:        bridge,
+		confirm:       initialConfirm,
+		mcpSummary:    summarizeMCPStatuses(mcpMgr.Statuses()),
+		statusMsg:     initialStatus,
 		chat:          chat.New(),
 		input:         input.New("Build me a startup. Do not hallucinate. Do not make mistakes."),
 		spinner:       sp,
 		help:          h,
-		mode:          TUIModeChat,
+		mode:          mode,
 		cwd:           cwd,
 	}, nil
 }
 
 func (m Model) Init() tea.Cmd {
-	return m.input.Init()
+	return tea.Batch(
+		m.input.Init(),
+		startAndAwaitMCP(m.mcp, m.bridge),
+		listenForMCPApprovals(m.bridge),
+	)
 }
 
 func (m Model) innerSize() (int, int) {
@@ -119,13 +159,18 @@ func (m Model) recalcLayout() Model {
 	m.help.Width = innerW
 	m.input.SetWidth(max(innerW-styles.InputStyle.GetHorizontalFrameSize(), 1))
 
+	bottomH := lipgloss.Height(m.inputView(innerW))
+	if m.mode == TUIModeConfirm {
+		bottomH = lipgloss.Height(m.confirmView(innerW))
+	}
 	chromeH := lipgloss.Height(m.headerView(innerW)) +
-		lipgloss.Height(m.inputView(innerW)) +
+		bottomH +
 		lipgloss.Height(m.footerView(innerW))
 	chatH := max(innerH-chromeH, 1)
 
 	m.chat.SetSize(innerW, chatH)
 	m.modelPicker.SetSize(innerW, innerH)
 	m.sessionPicker.SetSize(innerW, innerH)
+	m.mcpPicker.SetSize(innerW, innerH)
 	return m
 }

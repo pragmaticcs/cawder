@@ -28,10 +28,20 @@ func (m Model) View() string {
 			m.inputView(innerW),
 			m.footerView(innerW),
 		)
+	case TUIModeConfirm:
+		content = lipgloss.JoinVertical(
+			lipgloss.Left,
+			m.headerView(innerW),
+			m.chat.View(),
+			m.confirmView(innerW),
+			m.footerView(innerW),
+		)
 	case TUIModeModelSelect:
 		content = m.modelPicker.View()
 	case TUIModeSessionSelect:
 		content = m.sessionPicker.View()
+	case TUIModeMCPList:
+		content = m.mcpPicker.View()
 	}
 
 	return styles.AppStyle.Render(content)
@@ -61,7 +71,7 @@ func (m Model) headerView(innerW int) string {
 	}
 
 	topRow := badge
-	if path := shortenHome(m.cwd); path != "" {
+	if path := shortenHome(sanitizeUI(m.cwd, false)); path != "" {
 		avail := innerW - lipgloss.Width(badge) - 2
 		if avail >= 4 {
 			right := styleHeaderPath(truncateLeftRunes(path, avail))
@@ -105,15 +115,19 @@ func (m Model) footerView(innerW int) string {
 		pct = (float64(m.tokenCount) / float64(limit)) * 100
 	}
 
-	statusModel := fmt.Sprintf("model: %s", m.selectedModel.Name)
+	statusModel := fmt.Sprintf("model: %s", sanitizeUI(m.selectedModel.Name, false))
 	statusContext := fmt.Sprintf("ctx: %d/%s (%.0f%%)", m.tokenCount, limitStr, pct)
 	statusText := fmt.Sprintf("%s  •  %s", statusModel, statusContext)
+	if m.mcpSummary != "" {
+		statusText = fmt.Sprintf("%s  •  %s", statusText, sanitizeUI(m.mcpSummary, false))
+	}
 
+	safeStatusMsg := sanitizeUI(m.statusMsg, false)
 	var statusLine string
 	if m.responding {
 		label := "generating..."
-		if m.statusMsg != "" {
-			label = m.statusMsg
+		if safeStatusMsg != "" {
+			label = safeStatusMsg
 		}
 		timeStr := fmt.Sprintf("%.1fs", m.elapsed.Seconds())
 		statusText = fmt.Sprintf("%s (%s)  •  %s", label, timeStr, statusText)
@@ -121,8 +135,8 @@ func (m Model) footerView(innerW int) string {
 		statusText = truncateRunes(statusText, max(innerW-lipgloss.Width(spinnerView), 1))
 		statusLine = spinnerView + styles.StatusStyle.Render(statusText)
 	} else {
-		if m.statusMsg != "" {
-			statusText = fmt.Sprintf("%s  •  %s", statusText, m.statusMsg)
+		if safeStatusMsg != "" {
+			statusText = fmt.Sprintf("%s  •  %s", statusText, safeStatusMsg)
 		}
 		statusText = truncateRunes(statusText, max(innerW, 1))
 		statusLine = styles.StatusStyle.Render(statusText)

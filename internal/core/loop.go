@@ -13,6 +13,7 @@ import (
 	"github.com/pragmaticcs/cawder/internal/core/client"
 	"github.com/pragmaticcs/cawder/internal/core/common"
 	"github.com/pragmaticcs/cawder/internal/core/config"
+	mcpclient "github.com/pragmaticcs/cawder/internal/core/mcp"
 	"github.com/pragmaticcs/cawder/internal/core/memory"
 	"github.com/pragmaticcs/cawder/internal/core/parser"
 	"github.com/pragmaticcs/cawder/internal/core/tools"
@@ -28,15 +29,18 @@ const (
 type AgentLoop struct {
 	MaxSteps int
 
-	client     *client.OpenAIClient
-	parser     *parser.Parser
-	tools      *tools.Registry
-	memory     *memory.ContextManager
-	sandbox    *tools.Sandbox
-	sbWarnOnce sync.Once
-	model      config.AgentModel
-	turnSeq    int
-	initErr    error
+	client          *client.OpenAIClient
+	parser          *parser.Parser
+	tools           *tools.Registry
+	memory          *memory.ContextManager
+	sandbox         *tools.Sandbox
+	sbWarnOnce      sync.Once
+	mcp             *mcpclient.Manager
+	mcpSyncEpoch    uint64
+	seenMCPWarnings map[string]bool
+	model           config.AgentModel
+	turnSeq         int
+	initErr         error
 }
 
 func NewAgentLoop(model config.AgentModel, system string, session *memory.Session, sandbox ...config.SandboxConfig) *AgentLoop {
@@ -102,6 +106,20 @@ func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.S
 		sandbox:  sb,
 		model:    model,
 	}, nil
+}
+
+// WithMCP attaches an app-scoped MCP manager without transferring ownership
+// (the caller remains responsible for calling mcp.Manager.Close on app exit).
+func (a *AgentLoop) WithMCP(m *mcpclient.Manager) *AgentLoop {
+	if a == nil || a.initErr != nil {
+		return a
+	}
+	a.mcp = m
+	a.mcpSyncEpoch = 0
+	if a.mcp != nil && a.tools != nil && a.mcp.Ready() {
+		_ = a.mcp.Sync(context.Background(), a.tools, &a.mcpSyncEpoch)
+	}
+	return a
 }
 
 func (a *AgentLoop) Close() error {
@@ -233,6 +251,33 @@ func (t *agentTurn) absorb(ev parser.Event) parser.Event {
 	return ev
 }
 
+func (a *AgentLoop) syncMCP(ctx context.Context, out chan<- AgentEvent) bool {
+	if a.mcp == nil {
+		return true
+	}
+	if !a.mcp.Ready() {
+		if !common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: "Connecting MCP servers..."}) {
+			return false
+		}
+		if err := a.mcp.WaitReady(ctx); err != nil {
+			return false
+		}
+	}
+	for _, w := range a.mcp.Sync(ctx, a.tools, &a.mcpSyncEpoch) {
+		if a.seenMCPWarnings == nil {
+			a.seenMCPWarnings = make(map[string]bool)
+		}
+		if a.seenMCPWarnings[w] {
+			continue
+		}
+		a.seenMCPWarnings[w] = true
+		if !common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: w}) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, error) {
 	if a.initErr != nil {
 		return nil, a.initErr
@@ -262,6 +307,9 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 		limit := a.maxSteps()
 
 		for step := 1; step <= limit; step++ {
+			if !a.syncMCP(ctx, out) {
+				return
+			}
 			if err := a.maybeCompact(ctx, out); err != nil {
 				if ctx.Err() != nil {
 					return

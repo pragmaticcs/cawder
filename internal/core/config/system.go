@@ -1,9 +1,7 @@
 package config
 
 import (
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -14,19 +12,34 @@ const SystemPrompt = "You are a helpful coding agent named Cawder working in {{C
 	"Always use relative paths (e.g. \"file.txt\") for files inside the working directory. " +
 	"Take one concrete step at a time. When invoking tools always use the correct tool call format."
 
-const osPlaceholder string = "{{OS}}"
+const (
+	osPlaceholder      = "{{OS}}"
+	maxPromptFileBytes = 256 * 1024
+)
 
 func LoadSystemPrompt(dirName, fileName string) (string, error) {
-	filePath := filepath.Join(".", dirName, fileName)
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return resolveSystemPrompt(SystemPrompt), nil
+	system := SystemPrompt
+
+	if globalDir, err := UserAppConfigDir(dirName); err == nil {
+		globalPath := filepath.Join(globalDir, fileName)
+		data, exists, err := readRegularFile(globalPath, maxPromptFileBytes)
+		if err != nil {
+			return "", fmt.Errorf("failed to read global %s: %w", fileName, err)
 		}
-		return "", fmt.Errorf("failed to read %s: %w", fileName, err)
+		if exists && len(data) > 0 {
+			system += fmt.Sprintf("\nHere are global user instructions:\n%s", string(data))
+		}
 	}
 
-	system := SystemPrompt + fmt.Sprintf("\nHere are additional instructions:\n%s", string(data))
+	rel := filepath.Join(filepath.Clean(dirName), filepath.Clean(fileName))
+	data, exists, err := readProjectRegularFile(".", rel, maxPromptFileBytes)
+	if err != nil {
+		return "", fmt.Errorf("failed to read %s: %w", fileName, err)
+	}
+	if exists && len(data) > 0 {
+		system += fmt.Sprintf("\nHere are additional instructions:\n%s", string(data))
+	}
+
 	return resolveSystemPrompt(system), nil
 }
 

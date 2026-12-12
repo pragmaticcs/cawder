@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/pragmaticcs/cawder/internal/core/config"
@@ -32,7 +31,7 @@ func main() {
 	}
 	cfg.System = system
 
-	sessions, err := memory.NewSessionManager(filepath.Join(configDir, sessionDir))
+	sessions, err := memory.NewProjectSessionManager(".cawder", ".")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error running cawder:", err)
 		os.Exit(1)

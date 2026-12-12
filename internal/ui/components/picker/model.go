@@ -58,3 +58,23 @@ func New[T any](title string, values []T, titleFn, descFn func(T) string, width,
 		ready: true,
 	}
 }
+
+func (m *Model[T]) SetItemsKeepingSelection(values []T, titleFn, descFn func(T) string) tea.Cmd {
+	if !m.ready {
+		return nil
+	}
+	prevIdx := m.list.Index()
+	items := make([]list.Item, len(values))
+	for i, v := range values {
+		items[i] = entry[T]{
+			value: v,
+			title: titleFn(v),
+			desc:  descFn(v),
+		}
+	}
+	cmd := m.list.SetItems(items)
+	if len(items) > 0 {
+		m.list.Select(min(max(prevIdx, 0), len(items)-1))
+	}
+	return cmd
+}

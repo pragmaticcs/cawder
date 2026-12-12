@@ -7,6 +7,7 @@ type KeyMap struct {
 	Quit          key.Binding
 	SelectModel   key.Binding
 	SelectSession key.Binding
+	MCPStatus     key.Binding
 }
 
 var Keys = KeyMap{
@@ -26,6 +27,10 @@ var Keys = KeyMap{
 		key.WithKeys("alt+s"),
 		key.WithHelp("alt+s", "select session"),
 	),
+	MCPStatus: key.NewBinding(
+		key.WithKeys("alt+t"),
+		key.WithHelp("alt+t", "mcp servers"),
+	),
 }
 
 func (k KeyMap) ShortHelp() []key.Binding {
@@ -34,6 +39,7 @@ func (k KeyMap) ShortHelp() []key.Binding {
 		k.Quit,
 		k.SelectModel,
 		k.SelectSession,
+		k.MCPStatus,
 	}
 }
 
@@ -44,6 +50,7 @@ func (k KeyMap) FullHelp() [][]key.Binding {
 			k.Quit,
 			k.SelectModel,
 			k.SelectSession,
+			k.MCPStatus,
 		},
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pragmaticcs/cawder/internal/ui/styles"
 )
@@ -29,7 +30,7 @@ func NewToolCall(id, name string) Model {
 		Type: MessageToolCall,
 		Tool: ToolInfo{
 			CallID: id,
-			Name:   name,
+			Name:   sanitizeToolText(name, false),
 			Status: ToolStatusRunning,
 		},
 	}
@@ -37,7 +38,7 @@ func NewToolCall(id, name string) Model {
 
 func (m *Model) AppendToolDelta(name, delta string) {
 	if name != "" && m.Tool.Name == "" {
-		m.Tool.Name = name
+		m.Tool.Name = sanitizeToolText(name, false)
 	}
 	m.Tool.ArgBytes += len(delta)
 	if len(m.Tool.argHead) < maxToolPreviewBytes && delta != "" {
@@ -47,7 +48,7 @@ func (m *Model) AppendToolDelta(name, delta string) {
 		}
 		m.Tool.argHead += delta
 		if m.Tool.MainArg == "" {
-			m.Tool.MainArg = extractMainArgPreview(m.Tool.argHead)
+			m.Tool.MainArg = sanitizeToolText(extractMainArgPreview(m.Tool.argHead), false)
 		}
 	}
 	m.rendered = ""
@@ -55,14 +56,14 @@ func (m *Model) AppendToolDelta(name, delta string) {
 
 func (m *Model) CompleteToolCall(name, mainArg, result string, isError bool) {
 	if name != "" && m.Tool.Name == "" {
-		m.Tool.Name = name
+		m.Tool.Name = sanitizeToolText(name, false)
 	}
 	if mainArg != "" {
-		m.Tool.MainArg = mainArg
+		m.Tool.MainArg = sanitizeToolText(mainArg, false)
 	} else if m.Tool.MainArg == "" && m.Tool.argHead != "" {
-		m.Tool.MainArg = extractMainArgPreview(m.Tool.argHead)
+		m.Tool.MainArg = sanitizeToolText(extractMainArgPreview(m.Tool.argHead), false)
 	}
-	m.Tool.Result = result
+	m.Tool.Result = sanitizeToolText(result, true)
 	if isError {
 		m.Tool.Status = ToolStatusError
 	} else {
@@ -72,12 +73,13 @@ func (m *Model) CompleteToolCall(name, mainArg, result string, isError bool) {
 }
 
 func (t ToolInfo) View(width int) string {
-	name := t.Name
+	name := sanitizeToolText(t.Name, false)
 	if name == "" {
 		name = "tool"
 	}
+	mainArg := sanitizeToolText(t.MainArg, false)
 
-	header := fmt.Sprintf("%s(%s)", name, t.MainArg)
+	header := fmt.Sprintf("%s(%s)", name, mainArg)
 	switch t.Status {
 	case ToolStatusRunning:
 		if t.ArgBytes > 0 {
@@ -89,7 +91,7 @@ func (t ToolInfo) View(width int) string {
 
 	case ToolStatusError:
 		head := styles.ToolCallErrorStyle.Render(header)
-		body := truncateToolResult(t.Result)
+		body := truncateToolResult(sanitizeToolText(t.Result, true))
 		if body == "" {
 			return head
 		}
@@ -98,7 +100,7 @@ func (t ToolInfo) View(width int) string {
 
 	default:
 		head := styles.ToolCallStyle.Render(header)
-		body := truncateToolResult(t.Result)
+		body := truncateToolResult(sanitizeToolText(t.Result, true))
 		if body == "" {
 			return head
 		}
@@ -133,20 +135,22 @@ func extractMainArgPreview(raw string) string {
 	if raw == "" {
 		return ""
 	}
+	previewKeys := []string{"path", "command", "query", "url", "uri", "id", "name"}
 	var m map[string]any
 	if json.Unmarshal([]byte(raw), &m) == nil {
-		for _, k := range []string{"path", "command", "query"} {
+		for _, k := range previewKeys {
 			if s, ok := m[k].(string); ok && s != "" {
 				return s
 			}
 		}
 	}
-	for _, k := range []string{`"path"`, `"command"`, `"query"`} {
-		idx := strings.Index(raw, k)
+	for _, k := range previewKeys {
+		quotedKey := `"` + k + `"`
+		idx := strings.Index(raw, quotedKey)
 		if idx < 0 {
 			continue
 		}
-		rest := raw[idx+len(k):]
+		rest := raw[idx+len(quotedKey):]
 		colon := strings.IndexByte(rest, ':')
 		if colon < 0 {
 			continue
@@ -183,4 +187,105 @@ func readPartialJSONString(s string) (string, bool) {
 		b.WriteByte(c)
 	}
 	return "", false
+}
+
+func sanitizeToolText(s string, keepNewlines bool) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == 0x1b {
+			i = skipToolEscape(s, i+1)
+			continue
+		}
+		if c == 0x9b {
+			i = skipToolCSI(s, i+1)
+			continue
+		}
+		if c == 0x9d {
+			i = skipToolOSC(s, i+1)
+			continue
+		}
+		if c < 0x20 {
+			if keepNewlines && (c == '\n' || c == '\t') {
+				b.WriteByte(c)
+			} else if !keepNewlines && (c == '\t' || c == '\n' || c == '\r') {
+				b.WriteByte(' ')
+			}
+			i++
+			continue
+		}
+		if c == 0x7f {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+func skipToolEscape(s string, i int) int {
+	if i >= len(s) {
+		return i
+	}
+	switch s[i] {
+	case '[':
+		return skipToolCSI(s, i+1)
+	case ']':
+		return skipToolOSC(s, i+1)
+	case 'P', 'X', '^', '_':
+		for i < len(s) {
+			if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+				return i + 2
+			}
+			i++
+		}
+		return len(s)
+	default:
+		for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+			i++
+		}
+		if i < len(s) {
+			i++
+		}
+		return i
+	}
+}
+
+func skipToolCSI(s string, i int) int {
+	for i < len(s) {
+		b := s[i]
+		i++
+		if b >= 0x40 && b <= 0x7e {
+			return i
+		}
+	}
+	return len(s)
+}
+
+func skipToolOSC(s string, i int) int {
+	for i < len(s) {
+		if s[i] == 0x07 {
+			return i + 1
+		}
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+			return i + 2
+		}
+		i++
+	}
+	return len(s)
 }

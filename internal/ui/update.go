@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/pragmaticcs/cawder/internal/core"
 	"github.com/pragmaticcs/cawder/internal/core/config"
+	mcpclient "github.com/pragmaticcs/cawder/internal/core/mcp"
 	"github.com/pragmaticcs/cawder/internal/core/memory"
 	"github.com/pragmaticcs/cawder/internal/ui/components/chat"
 	"github.com/pragmaticcs/cawder/internal/ui/components/input"
@@ -43,7 +44,43 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, tickTimer())
 		}
 
+	case mcpReadyMsg:
+		if msg.mgr == m.mcp {
+			m.mcpSummary = summarizeMCPStatuses(msg.statuses)
+			if m.agent != nil {
+				m.agent.WithMCP(m.mcp)
+				m.tokenCount = m.agent.TokenCount()
+			}
+			var listCmd tea.Cmd
+			if m.mode == TUIModeMCPList {
+				listCmd = m.mcpPicker.SetItemsKeepingSelection(msg.statuses, mcpServerTitle, mcpServerDesc)
+			}
+			m = m.recalcLayout()
+			return m, listCmd
+		}
+		return m, nil
+
+	case mcpApprovalMsg:
+		nextListen := listenForMCPApprovals(m.bridge)
+		if !m.responding || msg.req.ctx.Err() != nil {
+			msg.req.respond(false)
+			return m, nextListen
+		}
+		if m.mode == TUIModeConfirm && m.confirm != nil {
+			m.confirmQueue = append(m.confirmQueue, msg.req)
+			return m, nextListen
+		}
+		req := msg.req
+		m.confirm = newToolConfirm(&req)
+		m.mode = TUIModeConfirm
+		m = m.recalcLayout()
+		return m, nextListen
+
 	case tea.KeyMsg:
+		if m.mode == TUIModeConfirm {
+			return m.handleConfirmKey(msg)
+		}
+
 		if m.mode == TUIModeChat {
 			switch {
 			case msg.String() == "ctrl+c":
@@ -83,7 +120,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						cmds = append(cmds, errCmd)
 						return m, tea.Batch(cmds...)
 					}
-					m.agent = core.NewAgentLoop(m.selectedModel, m.config.System, newSession, m.config.Sandbox)
+					m.agent = m.newAgent(newSession)
 					m.tokenCount = m.agent.TokenCount()
 				}
 
@@ -165,6 +202,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					innerH,
 				)
 				return m, nil
+
+			case key.Matches(msg, keys.Keys.MCPStatus):
+				if m.responding {
+					return m, nil
+				}
+				innerW, innerH := m.innerSize()
+				var statuses []mcpclient.ServerStatus
+				if m.mcp != nil {
+					statuses = m.mcp.Statuses()
+				}
+				m.mode = TUIModeMCPList
+				m.mcpPicker = picker.New(
+					"MCP Servers (enter: toggle, esc: close)",
+					statuses,
+					mcpServerTitle,
+					mcpServerDesc,
+					innerW,
+					innerH,
+				)
+				return m, nil
 			}
 		}
 
@@ -172,6 +229,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.runID != m.runID {
 			return m, nil
 		}
+		m = m.clearToolConfirm()
 		m.responding = false
 		m.agentCh = nil
 		if m.cancel != nil {
@@ -203,6 +261,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case picker.SelectedMsg[SessionItem]:
 		m = m.cancelRun()
+		m.bridge.ClearSessionAllows()
 		var session *memory.Session
 		var err error
 		if msg.Value.IsNew {
@@ -221,11 +280,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			_ = m.agent.Close()
 		}
 		m.chat, cmds = m.loadSessionIntoChat(session, cmds)
-		m.agent = core.NewAgentLoop(m.selectedModel, m.config.System, session)
+		m.agent = m.newAgent(session)
 		m.tokenCount = m.agent.TokenCount()
 		m.mode = TUIModeChat
 		cmds = append(cmds, m.input.Focus())
 		return m, tea.Batch(cmds...)
+
+	case picker.SelectedMsg[mcpclient.ServerStatus]:
+		if m.mcp == nil {
+			m.mode = TUIModeChat
+			return m, m.input.Focus()
+		}
+		nextEnabled := !msg.Value.Enabled
+		toggleCmd := toggleMCPServerCmd(m.mcp, msg.Value.Name, nextEnabled)
+		statuses := m.mcp.Statuses()
+		m.mcpSummary = summarizeMCPStatuses(statuses)
+		listCmd := m.mcpPicker.SetItemsKeepingSelection(statuses, mcpServerTitle, mcpServerDesc)
+		return m, tea.Batch(toggleCmd, listCmd)
 
 	case picker.CancelledMsg:
 		m.mode = TUIModeChat
@@ -248,6 +319,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case TUIModeSessionSelect:
 		m.sessionPicker, cmd = m.sessionPicker.Update(msg)
 		cmds = append(cmds, cmd)
+
+	case TUIModeMCPList:
+		m.mcpPicker, cmd = m.mcpPicker.Update(msg)
+		cmds = append(cmds, cmd)
 	}
 
 	if m.responding {
@@ -258,6 +333,122 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+func (m Model) handleConfirmKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	if m.confirm == nil {
+		m.mode = TUIModeChat
+		return m.recalcLayout(), m.input.Focus()
+	}
+
+	k := msg.String()
+	if k == "ctrl+c" {
+		m = m.shutdown()
+		return m, tea.Quit
+	}
+
+	switch k {
+	case "up", "down", "pgup", "pgdown", "ctrl+u", "ctrl+d":
+		var cmd tea.Cmd
+		m.chat, cmd = m.chat.Update(msg)
+		return m, cmd
+	}
+
+	switch m.confirm.kind {
+	case confirmProjectMCP:
+		switch k {
+		case "y", "Y":
+			if err := config.ApproveProjectMCP(m.config.ConfigDirName(), m.cwd, m.config.RawProjectMCP); err != nil {
+				m.statusMsg = fmt.Sprintf("mcp trust error: %v", err)
+				m.confirm = nil
+				m.mode = TUIModeChat
+				return m.recalcLayout(), m.input.Focus()
+			}
+			if m.config.MCP.ToolTimeoutSeconds == 0 {
+				m.config.MCP.ToolTimeoutSeconds = m.config.RawProjectMCP.ToolTimeoutSeconds
+			}
+			if m.config.MCP.Servers == nil {
+				m.config.MCP.Servers = make(map[string]config.MCPServerConfig, len(m.config.RawProjectMCP.Servers))
+			}
+			for name, srv := range m.config.RawProjectMCP.Servers {
+				m.config.MCP.Servers[name] = srv
+			}
+			m.config.UntrustedMCPServers = nil
+			if m.mcp != nil {
+				_ = m.mcp.Close()
+			}
+			m.mcp = mcpclient.NewManager(m.cwd, m.config.MCP)
+			m.mcp.SetApprover(m.bridge.Approve)
+			m.mcpSummary = summarizeMCPStatuses(m.mcp.Statuses())
+			if m.agent != nil {
+				m.agent.WithMCP(m.mcp)
+			}
+			m.confirm = nil
+			m.mode = TUIModeChat
+			return m.recalcLayout(), tea.Batch(startAndAwaitMCP(m.mcp, m.bridge), m.input.Focus())
+
+		case "n", "N", "esc":
+			m.config.UntrustedMCPServers = nil
+			m.confirm = nil
+			m.mode = TUIModeChat
+			return m.recalcLayout(), m.input.Focus()
+		}
+		return m, nil
+
+	case confirmMCPTool:
+		switch k {
+		case "y", "Y":
+			m.confirm.toolReq.respond(true)
+			return m.advanceConfirmQueue()
+		case "a", "A":
+			m.bridge.AllowForSession(m.confirm.toolReq.server, m.confirm.toolReq.remoteTool)
+			m.confirm.toolReq.respond(true)
+			return m.advanceConfirmQueue()
+		case "n", "N", "esc":
+			m.confirm.toolReq.respond(false)
+			return m.advanceConfirmQueue()
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+func (m Model) advanceConfirmQueue() (Model, tea.Cmd) {
+	for len(m.confirmQueue) > 0 {
+		next := m.confirmQueue[0]
+		m.confirmQueue = m.confirmQueue[1:]
+		if !m.responding || next.ctx.Err() != nil {
+			next.respond(false)
+			continue
+		}
+		m.confirm = newToolConfirm(&next)
+		m.mode = TUIModeConfirm
+		return m.recalcLayout(), nil
+	}
+	m.confirm = nil
+	m.mode = TUIModeChat
+	return m.recalcLayout(), m.input.Focus()
+}
+
+func (m Model) clearToolConfirm() Model {
+	if m.confirm != nil && m.confirm.kind == confirmMCPTool {
+		m.confirm.toolReq.respond(false)
+		m.confirm = nil
+		if m.mode == TUIModeConfirm {
+			m.mode = TUIModeChat
+		}
+	}
+	for _, req := range m.confirmQueue {
+		req.respond(false)
+	}
+	m.confirmQueue = nil
+	return m.recalcLayout()
+}
+
+func (m Model) newAgent(session *memory.Session) *core.AgentLoop {
+	loop := core.NewAgentLoop(m.selectedModel, m.config.System, session, m.config.Sandbox)
+	return loop.WithMCP(m.mcp)
+}
+
 func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 	switch e := ev.(type) {
 	case core.AgentEventInvoke:
@@ -266,10 +457,15 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 			m.tokenCount = m.agent.TokenCount()
 		}
 		return m, listenForAgent(m.runID, m.agentCh)
+
 	case core.AgentEventStatus:
-		m.statusMsg = e.Message
+		m.statusMsg = sanitizeUI(e.Message, false)
 		m.needTokenSync = true
+		if m.mcp != nil && strings.HasPrefix(e.Message, "mcp server ") {
+			m.mcpSummary = summarizeMCPStatuses(m.mcp.Statuses())
+		}
 		return m, listenForAgent(m.runID, m.agentCh)
+
 	case core.AgentEventResponseChunk:
 		m.syncTokenCount()
 		m.statusMsg = ""
@@ -326,12 +522,14 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 		return m, tea.Batch(cmd, listenForAgent(m.runID, m.agentCh))
 
 	case core.AgentEventDone:
+		m = m.clearToolConfirm()
 		m.responding = false
 		m.agentCh = nil
 		m.needTokenSync = false
 		if strings.HasPrefix(m.statusMsg, "Compacting") ||
 			strings.HasPrefix(m.statusMsg, "Context limit") ||
-			strings.HasPrefix(m.statusMsg, "Malformed") {
+			strings.HasPrefix(m.statusMsg, "Malformed") ||
+			strings.HasPrefix(m.statusMsg, "Connecting MCP") {
 			m.statusMsg = ""
 		}
 		if m.cancel != nil {
@@ -344,6 +542,7 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 		return m, cmd
 
 	case core.AgentEventError:
+		m = m.clearToolConfirm()
 		m.responding = false
 		m.agentCh = nil
 		m.needTokenSync = false
@@ -388,14 +587,22 @@ func (m Model) cancelRun() Model {
 		m.cancel()
 		m.cancel = nil
 	}
+	m = m.clearToolConfirm()
 	return m
 }
 
 func (m Model) shutdown() Model {
 	m = m.cancelRun()
+	if m.bridge != nil {
+		m.bridge.Close()
+	}
 	if m.agent != nil {
 		_ = m.agent.Close()
 		m.agent = nil
+	}
+	if m.mcp != nil {
+		_ = m.mcp.Close()
+		m.mcp = nil
 	}
 	if m.sessions != nil {
 		_ = m.sessions.Close()

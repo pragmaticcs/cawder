@@ -26,7 +26,7 @@ func (s *Store) ensureOpenLocked() error {
 	if s.f != nil {
 		return nil
 	}
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open store %s: %w", s.path, err)
 	}
