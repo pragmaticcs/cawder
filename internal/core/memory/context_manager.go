@@ -14,18 +14,29 @@ import (
 )
 
 const (
-	ReservedBuffer     int64   = 8192
-	highWatermarkRatio float64 = 0.85
-	lowWatermarkRatio  float64 = 0.60
-	keepRecentRatio    float64 = 0.25
-	keepRawExchanges   int     = 3
-	minMaskOutputBytes int     = 256
+	ReservedBuffer       int64   = 8192
+	highWatermarkRatio   float64 = 0.85
+	lowWatermarkRatio    float64 = 0.60
+	keepRecentRatio      float64 = 0.25
+	keepRawExchanges     int     = 3
+	minMaskOutputBytes   int     = 256
+	maxMemoryPromptBytes int     = 4608
 )
 
 const compactionSystemPrompt = "You are summarizing an ongoing coding agent conversation so work can continue cleanly within a smaller context window. " +
 	"Be concise, factual, and preserve: (1) the user's goal and constraints, (2) files inspected or modified (exact relative paths), " +
 	"(3) key findings, command/test results, and remaining bugs, (4) failed approaches not to repeat, and (5) the immediate next step. " +
 	"Do not invent file paths or output."
+
+const compactionSystemPromptWithMemory = compactionSystemPrompt +
+	"\n\nFormat your response with two sections:\n" +
+	"[Summary]\nConcise task summary covering items 1-5.\n\n" +
+	"[Durable Memory]\n" +
+	"List ONLY long-lived repository or user facts useful across future unrelated sessions " +
+	"(e.g. build/test commands, repo conventions, environment quirks) as `key: fact` lines " +
+	"(lowercase slug keys like `build`, `testing`, `conventions`). " +
+	"Do NOT include current bugs, task-specific edits, or next steps. " +
+	"Write NONE if there are no new durable facts."
 
 type exchange struct {
 	start int // inclusive index into activeIdxs
@@ -41,7 +52,10 @@ type ContextManager struct {
 	mu sync.RWMutex
 
 	history        []Message
+	baseSystem     string
 	system         Message
+	memoryPrompt   string
+	longTerm       *LongTermStore
 	session        *Session
 	tools          *tools.Registry
 	toolSchemaByte int
@@ -76,6 +90,7 @@ func NewContextManager(system string, maxTokens int, session *Session, registry 
 
 	return &ContextManager{
 		history:            msgs,
+		baseSystem:         system,
 		system:             Message{Role: RoleSystem, Content: system},
 		session:            session,
 		tools:              registry,
@@ -111,13 +126,75 @@ func (m *ContextManager) refreshToolSchemaLocked() {
 	if ver := m.tools.Version(); ver != m.toolSchemaVer {
 		m.toolSchemaByte = computeToolSchemaBytes(m.tools)
 		m.toolSchemaVer = ver
+		if m.longTerm != nil && len(m.memoryPrompt) > m.memoryByteBudgetLocked() {
+			m.refreshMemoryPromptLocked()
+		}
 	}
+}
+
+// SetLongTermMemory attaches a persistent memory store and loads a bounded
+// snapshot into the system prompt. The snapshot stays static between compactions
+// so local-model KV prefix caches remain valid across turns.
+func (m *ContextManager) SetLongTermMemory(ltm *LongTermStore) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.longTerm = ltm
+	m.refreshToolSchemaLocked()
+	m.refreshMemoryPromptLocked()
+}
+
+// RefreshLongTermMemory reloads the persistent memory snapshot into the system
+// prompt (useful after explicit user commands like /remember or /forget).
+func (m *ContextManager) RefreshLongTermMemory() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshToolSchemaLocked()
+	m.refreshMemoryPromptLocked()
+}
+
+func (m *ContextManager) memoryByteBudgetLocked() int {
+	budget := m.effectiveBudgetLocked()
+	if budget <= 0 {
+		return maxMemoryPromptBytes
+	}
+	baseBytes := m.toolSchemaByte + Message{Role: RoleSystem, Content: m.baseSystem}.CharCount()
+	baseTokens := m.estimator.Estimate(baseBytes)
+	maxTokens := min(budget/10, max(0, (budget*6/10)-baseTokens))
+	if maxTokens <= 0 {
+		return 0
+	}
+	return min(maxMemoryPromptBytes, maxTokens*3)
+}
+
+func (m *ContextManager) refreshMemoryPromptLocked() {
+	if m.longTerm == nil {
+		m.memoryPrompt = ""
+		m.system.Content = m.baseSystem
+		return
+	}
+	m.memoryPrompt = m.longTerm.FormatForPrompt(m.memoryByteBudgetLocked())
+	if m.memoryPrompt == "" {
+		m.system.Content = m.baseSystem
+		return
+	}
+	if strings.TrimSpace(m.baseSystem) == "" {
+		m.system.Content = m.memoryPrompt
+		return
+	}
+	m.system.Content = strings.TrimSpace(m.baseSystem) + "\n\n" + m.memoryPrompt
 }
 
 func (m *ContextManager) SetMaxTokens(maxTokens int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.maxTokens == int64(maxTokens) {
+		return
+	}
 	m.maxTokens = int64(maxTokens)
+	if m.longTerm != nil {
+		m.refreshToolSchemaLocked()
+		m.refreshMemoryPromptLocked()
+	}
 }
 
 func (m *ContextManager) add(msg Message) error {
@@ -334,8 +411,17 @@ func (m *ContextManager) NeedsCompaction() (CompactionPlan, bool) {
 		return CompactionPlan{}, false
 	}
 
+	sysPrompt := compactionSystemPrompt
+	if m.longTerm != nil {
+		sysPrompt = compactionSystemPromptWithMemory
+		if keys := m.longTerm.Keys("project"); len(keys) > 0 {
+			sysPrompt += "\nAlready stored project memory keys (omit unless genuinely new): " + strings.Join(keys, ", ")
+		}
+	}
+
 	compactEnd := activeIdxs[exchanges[splitEx].start]
-	transcript := m.buildCompactionTranscriptLocked(activeIdxs[:exchanges[splitEx].start], int(float64(budget)*0.65))
+	transcriptBudget := max(256, int(float64(budget)*0.65)-m.estimator.EstimateString(sysPrompt))
+	transcript := m.buildCompactionTranscriptLocked(activeIdxs[:exchanges[splitEx].start], transcriptBudget)
 	if transcript == "" {
 		return CompactionPlan{}, false
 	}
@@ -343,7 +429,7 @@ func (m *ContextManager) NeedsCompaction() (CompactionPlan, bool) {
 	return CompactionPlan{
 		CompactEnd: compactEnd,
 		Messages: []openai.ChatCompletionMessageParamUnion{
-			openai.SystemMessage(compactionSystemPrompt),
+			openai.SystemMessage(sysPrompt),
 			openai.UserMessage(transcript),
 		},
 	}, true
@@ -415,14 +501,20 @@ func (m *ContextManager) buildCompactionTranscriptLocked(idxs []int, maxTranscri
 	return strings.Join(kept, "\n\n---\n\n")
 }
 
-func (m *ContextManager) ApplyCompaction(compactEnd int, summary string) error {
-	summary = strings.TrimSpace(summary)
+func (m *ContextManager) ApplyCompaction(compactEnd int, rawSummary string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var summary string
+	var extracted map[string]string
+	if m.longTerm != nil {
+		summary, extracted = parseCompactionOutput(rawSummary)
+	} else {
+		summary = strings.TrimSpace(rawSummary)
+	}
 	if summary == "" {
 		return nil
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if compactEnd <= m.activeStart || compactEnd > len(m.history) {
 		return nil
@@ -437,12 +529,97 @@ func (m *ContextManager) ApplyCompaction(compactEnd int, summary string) error {
 	m.activeStart = compactEnd
 	m.maskBefore = max(m.maskBefore, compactEnd)
 
+	if m.longTerm != nil {
+		if len(extracted) > 0 {
+			_ = m.longTerm.SaveExtracted(extracted)
+		}
+		m.refreshMemoryPromptLocked()
+	}
+
 	if m.session != nil {
 		if err := m.session.Append(msg); err != nil {
 			return fmt.Errorf("persist compaction: %w", err)
 		}
 	}
 	return nil
+}
+
+func parseCompactionOutput(raw string) (summary string, memories map[string]string) {
+	raw = strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if raw == "" {
+		return "", nil
+	}
+
+	const (
+		modeInit = iota
+		modeSummary
+		modeMemory
+	)
+	mode := modeInit
+	var sumLines, memLines []string
+
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		norm := strings.Trim(strings.TrimLeft(trimmed, "#* "), ":* ")
+		switch {
+		case strings.EqualFold(norm, "[Summary]") || (strings.HasPrefix(trimmed, "#") && strings.EqualFold(norm, "Summary")):
+			mode = modeSummary
+		case strings.EqualFold(norm, "[Durable Memory]") || (strings.HasPrefix(trimmed, "#") && strings.EqualFold(norm, "Durable Memory")):
+			mode = modeMemory
+		case mode == modeMemory:
+			memLines = append(memLines, line)
+		default:
+			sumLines = append(sumLines, line)
+		}
+	}
+
+	summary = strings.TrimSpace(strings.Join(sumLines, "\n"))
+	memories = parseDurableMemoryLines(memLines)
+	return summary, memories
+}
+
+func parseDurableMemoryLines(lines []string) map[string]string {
+	var out map[string]string
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if after, ok := strings.CutPrefix(s, "- "); ok {
+			s = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(s, "* "); ok {
+			s = strings.TrimSpace(after)
+		}
+		if s == "" || strings.EqualFold(s, "none") || strings.EqualFold(s, "none.") ||
+			strings.EqualFold(s, "(none)") || strings.EqualFold(s, "n/a") {
+			continue
+		}
+		colon := strings.IndexByte(s, ':')
+		if colon <= 0 {
+			continue
+		}
+		rawKey := strings.Trim(strings.TrimSpace(s[:colon]), "`*\"'")
+		if len(rawKey) > 32 || strings.ContainsAny(rawKey, ".,;!?/()") {
+			continue
+		}
+		fact := strings.TrimSpace(s[colon+1:])
+		if len(fact) < 4 || strings.HasPrefix(fact, "//") || strings.EqualFold(fact, "none") {
+			continue
+		}
+		key, err := normalizeMemoryKey(rawKey)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		if prev, exists := out[key]; exists {
+			out[key] = prev + "; " + fact
+		} else {
+			out[key] = fact
+		}
+	}
+	return out
 }
 
 // ForceShrink tightens estimation and discards at least a quarter of older active exchanges

@@ -27,8 +27,11 @@ type SessionMeta struct {
 
 type Session struct {
 	SessionMeta
-	history []Message
-	store   *Store
+	history     []Message
+	store       *Store
+	sessionsDir string
+	dataDir     string
+	projectSlug string
 }
 
 func (s *Session) Append(m Message) error {
@@ -42,9 +45,31 @@ func (s *Session) Close() error {
 func (s *Session) History() []Message {
 	return s.history
 }
+func (s *Session) MemoryPaths() (projectFile, globalFile, sessionsDir string) {
+	if s == nil {
+		return "", "", ""
+	}
+	sessDir := s.sessionsDir
+	if sessDir == "" && s.Path != "" {
+		sessDir = filepath.Dir(s.Path)
+	}
+	if s.dataDir != "" && s.projectSlug != "" {
+		return filepath.Join(s.dataDir, "memory", s.projectSlug, "MEMORY.md"),
+			filepath.Join(s.dataDir, "memory", "global.md"),
+			sessDir
+	}
+	if sessDir != "" {
+		return filepath.Join(sessDir, "memory", "MEMORY.md"),
+			filepath.Join(sessDir, "memory", "global.md"),
+			sessDir
+	}
+	return "", "", ""
+}
 
 type SessionManager struct {
-	dir string
+	dir         string
+	dataDir     string
+	projectSlug string
 
 	mu     sync.Mutex
 	active *Session
@@ -57,21 +82,43 @@ func NewSessionManager(dir string) (*SessionManager, error) {
 	return &SessionManager{dir: dir}, nil
 }
 
-// NewProjectSessionManager stores sessions per canonical project path inside the
-// user's data directory (~/.local/share/<app>/sessions/<repo>-<hash>) so switching
-// repos never pollutes git working trees.
 func NewProjectSessionManager(dirName, workDir string) (*SessionManager, error) {
-	dir, err := ProjectSessionDir(dirName, workDir)
+	dataDir, slug, err := projectSlugAndDataDir(dirName, workDir)
 	if err != nil {
 		return nil, err
 	}
-	return NewSessionManager(dir)
+	sm, err := NewSessionManager(filepath.Join(dataDir, "sessions", slug))
+	if err != nil {
+		return nil, err
+	}
+	sm.dataDir = dataDir
+	sm.projectSlug = slug
+	return sm, nil
 }
 
 func ProjectSessionDir(dirName, workDir string) (string, error) {
-	dataDir, err := userAppDataDir(dirName)
+	dataDir, slug, err := projectSlugAndDataDir(dirName, workDir)
 	if err != nil {
 		return "", err
+	}
+	return filepath.Join(dataDir, "sessions", slug), nil
+}
+
+func ProjectMemoryPaths(dirName, workDir string) (projectFile, globalFile, sessionsDir string, err error) {
+	dataDir, slug, err := projectSlugAndDataDir(dirName, workDir)
+	if err != nil {
+		return "", "", "", err
+	}
+	return filepath.Join(dataDir, "memory", slug, "MEMORY.md"),
+		filepath.Join(dataDir, "memory", "global.md"),
+		filepath.Join(dataDir, "sessions", slug),
+		nil
+}
+
+func projectSlugAndDataDir(dirName, workDir string) (dataDir, slug string, err error) {
+	dataDir, err = userAppDataDir(dirName)
+	if err != nil {
+		return "", "", err
 	}
 	abs, err := filepath.Abs(workDir)
 	if err != nil {
@@ -82,8 +129,8 @@ func ProjectSessionDir(dirName, workDir string) (string, error) {
 	}
 
 	sum := sha256.Sum256([]byte(abs))
-	slug := sanitizeSessionSlug(filepath.Base(abs)) + "-" + hex.EncodeToString(sum[:6])
-	return filepath.Join(dataDir, "sessions", slug), nil
+	slug = sanitizeSessionSlug(filepath.Base(abs)) + "-" + hex.EncodeToString(sum[:6])
+	return dataDir, slug, nil
 }
 
 func userAppDataDir(dirName string) (string, error) {
@@ -207,6 +254,9 @@ func (sm *SessionManager) Create() (*Session, error) {
 	session := &Session{
 		SessionMeta: SessionMeta{ID: id, Path: path, ModTime: time.Now()},
 		store:       store,
+		sessionsDir: sm.dir,
+		dataDir:     sm.dataDir,
+		projectSlug: sm.projectSlug,
 	}
 	sm.active = session
 	return session, nil
@@ -234,6 +284,9 @@ func (sm *SessionManager) Open(id string) (*Session, error) {
 		SessionMeta: SessionMeta{ID: id, Path: path, ModTime: modTime},
 		store:       store,
 		history:     history,
+		sessionsDir: sm.dir,
+		dataDir:     sm.dataDir,
+		projectSlug: sm.projectSlug,
 	}
 	sm.active = session
 	return session, nil

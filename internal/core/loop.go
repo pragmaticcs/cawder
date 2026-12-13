@@ -20,19 +20,17 @@ import (
 )
 
 const (
-	defaultMaxSteps       = 40
-	maxParseRetries       = 2
-	maxDuplicateToolCalls = 4
+	maxParseRetries       = 4
+	maxDuplicateToolCalls = 8
 	compactionMaxTokens   = 2048
 )
 
 type AgentLoop struct {
-	MaxSteps int
-
 	client          *client.OpenAIClient
 	parser          *parser.Parser
 	tools           *tools.Registry
 	memory          *memory.ContextManager
+	longTerm        *memory.LongTermStore
 	sandbox         *tools.Sandbox
 	sbWarnOnce      sync.Once
 	mcp             *mcpclient.Manager
@@ -97,19 +95,28 @@ func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.S
 		session,
 		registry,
 	)
+
+	var ltm *memory.LongTermStore
+	if session != nil {
+		if projFile, globalFile, sessDir := session.MemoryPaths(); projFile != "" {
+			ltm = memory.NewLongTermStore(projFile, globalFile, sessDir)
+			ltm.SetCurrentSessionID(session.ID)
+			registry.ReplaceGroup("memory", []tools.Tool{tools.NewMemoryTool(ltm)})
+			mem.SetLongTermMemory(ltm)
+		}
+	}
+
 	return &AgentLoop{
-		MaxSteps: defaultMaxSteps,
 		client:   client.NewOpenAIClient(model.Url, model.Key),
 		parser:   parser.NewParser(parser.DefaultConventions...),
 		tools:    registry,
 		memory:   mem,
+		longTerm: ltm,
 		sandbox:  sb,
 		model:    model,
 	}, nil
 }
 
-// WithMCP attaches an app-scoped MCP manager without transferring ownership
-// (the caller remains responsible for calling mcp.Manager.Close on app exit).
 func (a *AgentLoop) WithMCP(m *mcpclient.Manager) *AgentLoop {
 	if a == nil || a.initErr != nil {
 		return a
@@ -120,6 +127,38 @@ func (a *AgentLoop) WithMCP(m *mcpclient.Manager) *AgentLoop {
 		_ = a.mcp.Sync(context.Background(), a.tools, &a.mcpSyncEpoch)
 	}
 	return a
+}
+
+func (a *AgentLoop) WithMemory(ltm *memory.LongTermStore) *AgentLoop {
+	if a == nil || a.initErr != nil {
+		return a
+	}
+	a.longTerm = ltm
+	if a.tools != nil {
+		if ltm != nil {
+			a.tools.ReplaceGroup("memory", []tools.Tool{tools.NewMemoryTool(ltm)})
+		} else {
+			a.tools.ReplaceGroup("memory", nil)
+		}
+	}
+	if a.memory != nil {
+		a.memory.SetLongTermMemory(ltm)
+	}
+	return a
+}
+
+func (a *AgentLoop) LongTermMemory() *memory.LongTermStore {
+	if a == nil {
+		return nil
+	}
+	return a.longTerm
+}
+
+func (a *AgentLoop) RefreshMemory() {
+	if a == nil || a.memory == nil {
+		return
+	}
+	a.memory.RefreshLongTermMemory()
 }
 
 func (a *AgentLoop) Close() error {
@@ -139,13 +178,6 @@ func (a *AgentLoop) SetModel(model config.AgentModel) {
 	if a.memory != nil {
 		a.memory.SetMaxTokens(model.Context)
 	}
-}
-
-func (a *AgentLoop) maxSteps() int {
-	if a.MaxSteps <= 0 {
-		return defaultMaxSteps
-	}
-	return a.MaxSteps
 }
 
 type agentTurn struct {
@@ -304,9 +336,8 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 
 		var lastSig string
 		repeatCount := 0
-		limit := a.maxSteps()
 
-		for step := 1; step <= limit; step++ {
+		for {
 			if !a.syncMCP(ctx, out) {
 				return
 			}
@@ -358,10 +389,6 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				return
 			}
 		}
-
-		common.TrySend[AgentEvent](ctx, out, AgentEventError{
-			Error: fmt.Errorf("agent stopped after reaching maximum steps (%d)", limit),
-		})
 	}()
 	return out, nil
 }

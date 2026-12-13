@@ -15,16 +15,17 @@
 
 ## Features
 
-- **Agent Capabilities**: provides the model with unsandboxed tools for reading, writing, editing files and command execution.
+- **Agent Capabilities**: provides the model with tools for reading, writing, editing files, command execution, and persistent memory. Commands can run inside a bubblewrap sandbox.
 - **Plug and Play Design**: supports most LLM inference engines that expose an OpenAI-compatible API, allowing for use with both local and cloud models. 
-- **Simple Configuration**: uses one `conf.toml` file in the `.cawder` directory for specifying models, servers, context window, API keys, and sandbox settings.
+- **Simple Configuration**: uses one `conf.toml` file in your OS user config directory (`~/.config/cawder/`) for specifying models, servers, context window, API keys, and sandbox settings.
 - **Familiar UI**: features a minimal TUI optimized for speed providing the features that you actually need: markdown rendering, model selection menu, resuming sessions.  
+- **Persistent Memory**: sessions are archived as JSONL transcripts, the agent maintains topic-keyed long-term memory, and old contexts are compacted automatically when they approach the window limit.
 - **Built for Speed**: implemented in Go to leverage its concurrency capabilities and efficient I/O operations.
 - **Minimal Dependencies**: utilizes the popular [Bubble Tea](https://github.com/charmbracelet/bubbletea) TUI framework and the official [OpenAI Go API Library](https://github.com/openai/openai-go). 
 
 ## Security
 
-> **WARNING:** Don't use this in an environment containing anything you care about. Seriously. Cawder gives the LLM unsandboxed access to your filesystem and command execution. It can potentially read, modify, delete, or execute anything accessible to the Cawder process.
+> **WARNING:** Don't use this in an environment containing anything you care about. Seriously. Cawder gives the LLM access to your filesystem and command execution. With sandbox mode enabled (`strict` or `auto`) commands run inside a bubblewrap container with only the project directory writable, but file tools and host-direct execution (`auto` fallback, `off` mode) can still read, modify, delete, or execute anything accessible to the Cawder process.
 
 Cawder is an experimental, work-in-progress project intended for educational purposes and personal use. It has not been extensively tested. 
 
@@ -46,7 +47,7 @@ git clone https://github.com/pragmaticcs/cawder
 ```
 > Support for Windows coming soon.
 
-3) Run cawder in your project, which will initialize a new `.cawder` directory with a blank config file (`conf.toml`):
+3) Run cawder in your project, which will initialize a new config file (`conf.toml`) in your OS user config directory (`~/.config/cawder/` on Linux):
 ```sh
 cawder
 ```
@@ -55,7 +56,7 @@ Using the harness with a local model requires OpenAI-compatible server running o
 
 ## Configuration
 
-Add or remove model profiles and configure sandbox/sampling parameters by editing the `conf.toml` file in the `.cawder` directory:
+The main config lives in your OS user config directory (`~/.config/cawder/` on Linux, `~/Library/Application Support/cawder/` on macOS, `%AppData%\cawder\` on Windows). Add or remove model profiles and configure sandbox/sampling parameters by editing the `conf.toml` file there:
 
 ```toml
 selected = "qwen" # default model profile
@@ -85,18 +86,53 @@ selected = "qwen" # default model profile
         # Use default sampling parameters if omitted
 
 [sandbox]
-    mode = "strict" # Controls execution environment (e.g., "strict", "permissive")
+    mode = "strict" # Command sandbox mode: "strict" (bubblewrap required), "auto" (fall back to host-direct if unavailable), or "off"
     network = false # Allow network access from the agent
-    auto_toolchains = true # Automatically enable/disable available toolchains
+    auto_toolchains = true # Automatically mount available toolchains into the sandbox
     protect_git_hooks = true # Protects against malicious Git hook execution
     ro_paths = ["./data"] # List of paths the agent can only read
     rw_paths = ["./output"] # List of paths the agent can read and write
-    pass_env = ["MY_SECRET_VAR"] # Environment variables to pass to the agent process
+    pass_env = ["MY_SECRET_VAR"] # Environment variables to pass into the sandbox
 ```
 
 > **NOTE**: This won't automatically download the model for you. The model has to be loaded in the inference engine of your choice before you can use it in the harness. Configuration is only needed so that the harness knows how to communicate correctly with the API.
 
-Setting the system prompt is done by creating a `SYSTEM.md` file in the `.cawder` directory. The full contents of `SYSTEM.md` will be added to the minimal default system instructions. 
+MCP servers are configured under the `[mcp]` section:
+
+```toml
+[mcp]
+    tool_timeout_seconds = 60 # Default timeout for MCP tool calls
+
+    [mcp.servers.github]
+        transport = "stdio" # "stdio", "http", "sse", or "auto"
+        command = "npx"
+        args = ["-y", "@modelcontextprotocol/server-github"]
+        env = { GITHUB_TOKEN = "API_KEY" }
+        require_approval = "unlisted" # "", "always", "unlisted", or "never"
+        auto_approve = ["get_file"]
+```
+
+The command sandbox is implemented with [bubblewrap](https://github.com/containers/bubblewrap) and currently only works on Linux. `strict` mode refuses to start without bwrap; `auto` falls back to host-direct execution with a warning; `off` disables command sandboxing entirely.
+
+### Project overrides
+
+A project can ship a `.cawder/conf.toml` that is merged on top of the global config. For safety, only `selected` (if the model exists in the global config) and `[mcp]` are honored; `models` and `sandbox` in project configs are ignored. Project-declared MCP servers stay disabled until you approve them in the TUI, which stores a fingerprint of the server definitions so changed configs require re-approval.
+
+### MCP servers
+
+Optional MCP server definitions can also live in a standalone `mcp.toml` next to the global `conf.toml`. Each server supports stdio, HTTP, and SSE transports, per-server tool timeouts, tool allow/deny lists, approval policies, and environment passthrough.
+
+### System prompt
+
+Setting the system prompt is done by creating a `SYSTEM.md` file, either in the user config directory (global instructions) or in the project's `.cawder` directory (additional instructions). Both are appended to the minimal default system instructions.
+
+## Memory
+
+Cawder persists everything it needs to resume work across sessions, all under your OS user data directory (`~/.local/share/cawder/` on Linux):
+
+- **Sessions**: every conversation is appended to a JSONL transcript, one file per session, organized per project. Past sessions can be resumed from the session menu.
+- **Long-term memory**: the agent has a `memory` tool that stores durable facts (build commands, repo conventions, gotchas) under short topic keys in two scopes: project and global. Memories are plain Markdown files (`MEMORY.md`, `global.md`) you can inspect and edit by hand. The agent can also search past session transcripts.
+- **Context compaction**: when a conversation approaches the configured context window, older tool output is masked away first, and if that isn't enough, older exchanges are summarized by the model. Durable facts extracted during compaction are saved into project memory automatically.
 
 ## Choosing a local LLM inference server 
 
@@ -112,7 +148,6 @@ Here are some LLM inference servers that expose an OpenAI-compatible API:
 The following features are not yet implemented but are on my roadmap:
 - Skills support
 - Web search tool
-- MCP support
 - Sub-agents
 
 ## FAQ
@@ -128,10 +163,6 @@ A: Probably not. Unless your favourite harness has been compromised by some mass
 **Q: Then why create your own harness?**
 
 A: Because most other harnesses still require customization in the form of writing or downloading plugins to get to an acceptable level of real productivity. So if I am forced to write extensions, I'd rather write them for my own harness. The goal of this project isn't to outperform established harnesses but to provide a small, understandable codebase with a minimal dependency footprint that I can audit and modify myself.
-
-**Q: Was this vibe-coded?**
-
-A: Ironically, no. I needed a codebase I understand and trust, and vibe-coding by definition requires you to not worry about the code. Though I did use AI to write some boilerplate and help with the parser.
 
 ## Acknowledgements
 
