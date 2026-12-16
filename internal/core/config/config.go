@@ -40,7 +40,7 @@ type (
 		PassEnv         []string `toml:"pass_env,omitempty"`
 	}
 	MCPConfig struct {
-		ToolTimeoutSeconds int                        `toml:"tool_timeout_seconds,omitempty"`
+		ToolTimeoutSeconds int                        `toml:"tool_timeout_seconds,omitzero"`
 		Servers            map[string]MCPServerConfig `toml:"servers,omitempty"`
 	}
 	MCPServerConfig struct {
@@ -58,16 +58,16 @@ type (
 		AllowDynamicTools   bool              `toml:"allow_dynamic_tools,omitempty"`
 		RequireApproval     string            `toml:"require_approval,omitempty"` // "", "always", "unlisted", "never"
 		AutoApprove         []string          `toml:"auto_approve,omitempty"`
-		StartupTimeout      int               `toml:"startup_timeout_seconds,omitempty"`
-		ToolTimeout         int               `toml:"tool_timeout_seconds,omitempty"`
+		StartupTimeout      int               `toml:"startup_timeout_seconds,omitzero"`
+		ToolTimeout         int               `toml:"tool_timeout_seconds,omitzero"`
 		IncludeTools        []string          `toml:"include_tools,omitempty"`
 		ExcludeTools        []string          `toml:"exclude_tools,omitempty"`
-		MaxOutputBytes      int               `toml:"max_output_bytes,omitempty"`
+		MaxOutputBytes      int               `toml:"max_output_bytes,omitzero"`
 	}
 	AgentModel struct {
 		Name    string                    `toml:"name"`
 		Url     string                    `toml:"url"`
-		Key     string                    `toml:"key,omitempty"`
+		Key     string                    `toml:"key"`
 		Context int                       `toml:"context"`
 		Params  *AgentModelSamplingParams `toml:"params,omitempty"`
 	}
@@ -79,6 +79,7 @@ type (
 		RepetitionPenalty *float64       `toml:"repetition_penalty,omitempty"`
 		PresencePenalty   *float64       `toml:"presence_penalty,omitempty"`
 		FrequencyPenalty  *float64       `toml:"frequency_penalty,omitempty"`
+		ReasoningEffort   string         `toml:"reasoning_effort,omitempty"` // "none", "minimal", "low", "medium", "high", "xhigh"
 		Extra             map[string]any `toml:"extra,omitempty"`
 	}
 )
@@ -117,11 +118,12 @@ func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
 		Selected: "local",
 		Sandbox:  DefaultSandboxConfig(),
+		MCP:      DefaultMCPConfig(),
 		Models: map[string]AgentModel{
 			"local": {
-				Name:    "MODEL_NAME",
+				Name:    "NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
 				Url:     "http://127.0.0.1:8080/v1",
-				Key:     "API_KEY",
+				Key:     "",
 				Context: 65536,
 				Params: &AgentModelSamplingParams{
 					Temperature:       new(0.6),
@@ -131,6 +133,7 @@ func DefaultAgentConfig() AgentConfig {
 					RepetitionPenalty: new(1.0),
 					PresencePenalty:   new(0.0),
 					FrequencyPenalty:  new(0.0),
+					ReasoningEffort:   "high",
 				},
 			},
 		},
@@ -169,14 +172,12 @@ func LoadConfig(dirName, fileName string) (*AgentConfig, error) {
 	cfg.ConfigDir = dirName
 	cfg.Sandbox = cfg.Sandbox.WithDefaults()
 
-	// Optionally merge standalone <UserConfigDir>/<app>/mcp.toml on top of global [mcp].
 	if extraMCP, err := LoadGlobalMCPConfig(dirName); err != nil {
 		return nil, err
 	} else {
 		mergeMCP(&cfg.MCP, extraMCP)
 	}
 
-	// Safely apply non-privileged project overrides from ./.cawder/config.toml.
 	if err := applyProjectOverlay(dirName, fileName, ".", &cfg); err != nil {
 		return nil, err
 	}
@@ -187,8 +188,27 @@ func LoadConfig(dirName, fileName string) (*AgentConfig, error) {
 	return &cfg, nil
 }
 
-// LoadGlobalMCPConfig reads optional standalone MCP server configuration from
-// <UserConfigDir>/<app>/mcp.toml.
+func DefaultMCPConfig() MCPConfig {
+	return MCPConfig{
+		Servers: map[string]MCPServerConfig{
+			"context7": {
+				Enabled:         new(false),
+				Transport:       "http",
+				URL:             "https://mcp.context7.com/mcp",
+				RequireApproval: "never",
+				MaxOutputBytes:  12288,
+			},
+			"exa": {
+				Enabled:         new(false),
+				Transport:       "http",
+				URL:             "https://mcp.exa.ai/mcp?dynamicHighlights=true",
+				RequireApproval: "never",
+				MaxOutputBytes:  12288,
+			},
+		},
+	}
+}
+
 func LoadGlobalMCPConfig(dirName string) (MCPConfig, error) {
 	dir, err := UserAppConfigDir(dirName)
 	if err != nil {
@@ -227,8 +247,6 @@ func LoadGlobalMCPConfig(dirName string) (MCPConfig, error) {
 	return out, nil
 }
 
-// ApproveProjectMCP persists a cryptographic fingerprint of projectMCP for workDir
-// inside the user's private config directory so project-local servers can run safely.
 func ApproveProjectMCP(dirName, workDir string, projectMCP MCPConfig) error {
 	if len(projectMCP.Servers) == 0 {
 		return nil

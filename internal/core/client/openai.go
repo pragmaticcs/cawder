@@ -23,6 +23,7 @@ type SamplingParams struct {
 	RepetitionPenalty *float64
 	PresencePenalty   *float64
 	FrequencyPenalty  *float64
+	ReasoningEffort   string
 	Extra             map[string]any
 }
 
@@ -79,6 +80,12 @@ func applySamplingParams(params *openai.ChatCompletionNewParams, sampling Sampli
 			option.WithJSONSet("repeat_penalty", *sampling.RepetitionPenalty),
 			option.WithJSONSet("repetition_penalty", *sampling.RepetitionPenalty),
 		)
+	}
+	if effort := strings.ToLower(strings.TrimSpace(sampling.ReasoningEffort)); effort != "" {
+		if effort == "off" {
+			effort = "none"
+		}
+		opts = append(opts, option.WithJSONSet("reasoning_effort", effort))
 	}
 	for k, v := range sampling.Extra {
 		opts = append(opts, option.WithJSONSet(k, v))
