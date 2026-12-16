@@ -5,15 +5,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const SystemPrompt = "You are a helpful coding agent named Cawder working in {{CWD}} " +
-	"under a {{OS}} environment. Use the provided tools to inspect and modify code. " +
+	"under a {{OS}} environment. Current date is {{DATE}}. Use the provided tools to inspect and modify code. " +
 	"Always use relative paths (e.g. \"file.txt\") for files inside the working directory. " +
 	"Take one concrete step at a time. When invoking tools always use the correct tool call format."
 
 const (
 	osPlaceholder      = "{{OS}}"
+	datePlaceholder    = "{{DATE}}"
 	maxPromptFileBytes = 256 * 1024
 )
 
@@ -44,5 +46,11 @@ func LoadSystemPrompt(dirName, fileName string) (string, error) {
 }
 
 func resolveSystemPrompt(raw string) string {
-	return strings.TrimSpace(strings.ReplaceAll(raw, osPlaceholder, runtime.GOOS))
+	return strings.TrimSpace(
+		strings.ReplaceAll(
+			strings.ReplaceAll(raw, osPlaceholder, runtime.GOOS),
+			datePlaceholder,
+			time.Now().Format("Jan 2, 2006"),
+		),
+	)
 }
