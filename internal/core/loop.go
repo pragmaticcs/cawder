@@ -686,22 +686,27 @@ func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out ch
 }
 
 func (a *AgentLoop) callTool(ctx context.Context, tc parser.ToolCall) (tools.ToolCallResult, error) {
-	t, ok := a.tools.Get(tc.Name)
+	t, schema, ok := a.tools.Lookup(tc.Name)
 	if !ok {
+		if hint := tools.SuggestName(tc.Name, a.tools.Names()); hint != "" {
+			return tools.ToolCallResult{}, fmt.Errorf("error: unknown tool %q (did you mean %q?)", tc.Name, hint)
+		}
 		return tools.ToolCallResult{}, fmt.Errorf("error: unknown tool %q", tc.Name)
 	}
 
 	rawArgs := strings.TrimSpace(tc.Arguments)
-	if rawArgs == "" {
-		rawArgs = "{}"
-	} else if !json.Valid([]byte(rawArgs)) {
+	if rawArgs != "" && !json.Valid([]byte(rawArgs)) {
 		if repaired := parser.RepairJSONControlChars(rawArgs); json.Valid([]byte(repaired)) {
 			rawArgs = repaired
 		}
 	}
-	rawArgs = coerceArgsForSchema(rawArgs, t.Schema())
 
-	return t.Call(ctx, json.RawMessage(rawArgs))
+	prepared, err := schema.Prepare(json.RawMessage(rawArgs))
+	if err != nil {
+		return tools.ToolCallResult{}, fmt.Errorf("error: invalid arguments for %s: %w", tc.Name, err)
+	}
+
+	return t.Call(ctx, prepared)
 }
 
 func coerceArgsForSchema(rawArgs string, schema map[string]any) string {
