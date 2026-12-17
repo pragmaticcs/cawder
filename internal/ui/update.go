@@ -511,6 +511,9 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 	case core.AgentEventToolResult:
 		m.tokenCount += e.TokenCount
 		m.needTokenSync = true
+		if strings.HasPrefix(m.statusMsg, "subagent") {
+			m.statusMsg = ""
+		}
 		var cmd tea.Cmd
 		m.chat, cmd = m.chat.Update(chat.ChatEventToolCallResult{
 			ID:      e.Call.ID,
@@ -529,7 +532,8 @@ func (m Model) handleAgentEvent(ev core.AgentEvent) (Model, tea.Cmd) {
 		if strings.HasPrefix(m.statusMsg, "Compacting") ||
 			strings.HasPrefix(m.statusMsg, "Context limit") ||
 			strings.HasPrefix(m.statusMsg, "Malformed") ||
-			strings.HasPrefix(m.statusMsg, "Connecting MCP") {
+			strings.HasPrefix(m.statusMsg, "Connecting MCP") ||
+			strings.HasPrefix(m.statusMsg, "subagent") {
 			m.statusMsg = ""
 		}
 		if m.cancel != nil {

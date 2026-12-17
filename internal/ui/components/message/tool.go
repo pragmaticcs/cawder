@@ -135,11 +135,14 @@ func extractMainArgPreview(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	previewKeys := []string{"path", "command", "query", "url", "uri", "id", "name"}
+	previewKeys := []string{"task", "path", "command", "query", "url", "uri", "id", "name"}
 	var m map[string]any
 	if json.Unmarshal([]byte(raw), &m) == nil {
 		for _, k := range previewKeys {
 			if s, ok := m[k].(string); ok && s != "" {
+				if k == "task" {
+					return clampArgPreview(s, 48)
+				}
 				return s
 			}
 		}
@@ -161,10 +164,25 @@ func extractMainArgPreview(raw string) string {
 		}
 		val, ok := readPartialJSONString(rest[1:])
 		if ok && val != "" {
+			if k == "task" {
+				return clampArgPreview(val, 48)
+			}
 			return val
 		}
 	}
 	return ""
+}
+
+func clampArgPreview(s string, maxBytes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := max(0, maxBytes-3)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 func readPartialJSONString(s string) (string, bool) {

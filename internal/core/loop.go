@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/openai/openai-go"
 	"github.com/pragmaticcs/cawder/internal/core/client"
@@ -20,10 +20,18 @@ import (
 )
 
 const (
-	maxParseRetries       = 4
-	maxDuplicateToolCalls = 8
-	compactionMaxTokens   = 2048
+	maxParseRetries           = 4
+	maxDuplicateToolCalls     = 8
+	maxSubagentDuplicateCalls = 3
+	compactionMaxTokens       = 2048
+	subagentMaxSteps          = 10
+	subagentMaxDuration       = 10 * time.Minute
 )
+
+const subagentSystemPrompt = "You are a focused read-only codebase research sub-agent. " +
+	"Inspect files efficiently using list_dir, search, and read_file (use offset/limit on large files). " +
+	"Return only a concise, factual report answering the task with exact relative file paths, " +
+	"symbol names, and line numbers. Report only what you directly observed; do not invent or speculate."
 
 type AgentLoop struct {
 	client          *client.OpenAIClient
@@ -38,6 +46,10 @@ type AgentLoop struct {
 	seenMCPWarnings map[string]bool
 	model           config.AgentModel
 	turnSeq         int
+	ownsSandbox     bool
+	isSubagent      bool
+	maxSteps        int
+	finalText       string
 	initErr         error
 }
 
@@ -89,32 +101,35 @@ func NewAgentLoopInDir(model config.AgentModel, system string, session *memory.S
 	registry.Register(tools.NewExecCommandTool(sb))
 	registry.Register(tools.NewSearchTool(sb))
 
+	loop := &AgentLoop{
+		client:      client.NewOpenAIClient(model.Url, model.Key),
+		parser:      parser.NewParser(parser.DefaultConventions...),
+		tools:       registry,
+		sandbox:     sb,
+		model:       model,
+		ownsSandbox: true,
+	}
+	registry.ReplaceGroup("subagent", []tools.Tool{tools.NewSubagentTool(sb, loop.runSubagent)})
+
 	mem := memory.NewContextManager(
 		system,
 		model.Context,
 		session,
 		registry,
 	)
+	loop.memory = mem
 
-	var ltm *memory.LongTermStore
 	if session != nil {
 		if projFile, globalFile, sessDir := session.MemoryPaths(); projFile != "" {
-			ltm = memory.NewLongTermStore(projFile, globalFile, sessDir)
+			ltm := memory.NewLongTermStore(projFile, globalFile, sessDir)
 			ltm.SetCurrentSessionID(session.ID)
 			registry.ReplaceGroup("memory", []tools.Tool{tools.NewMemoryTool(ltm)})
 			mem.SetLongTermMemory(ltm)
+			loop.longTerm = ltm
 		}
 	}
 
-	return &AgentLoop{
-		client:   client.NewOpenAIClient(model.Url, model.Key),
-		parser:   parser.NewParser(parser.DefaultConventions...),
-		tools:    registry,
-		memory:   mem,
-		longTerm: ltm,
-		sandbox:  sb,
-		model:    model,
-	}, nil
+	return loop, nil
 }
 
 func (a *AgentLoop) WithMCP(m *mcpclient.Manager) *AgentLoop {
@@ -162,6 +177,9 @@ func (a *AgentLoop) RefreshMemory() {
 }
 
 func (a *AgentLoop) Close() error {
+	if a == nil || !a.ownsSandbox || a.sandbox == nil {
+		return nil
+	}
 	return a.sandbox.Close()
 }
 
@@ -314,6 +332,7 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 	if a.initErr != nil {
 		return nil, a.initErr
 	}
+	a.finalText = ""
 	if err := a.memory.AddUserMessage(prompt); err != nil {
 		return nil, err
 	}
@@ -322,34 +341,48 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 	go func() {
 		defer close(out)
 
-		if warn := a.sandbox.Warning(); warn != "" {
-			var aborted bool
-			a.sbWarnOnce.Do(func() {
-				if !common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: warn}) {
-					aborted = true
+		if !a.isSubagent {
+			if warn := a.sandbox.Warning(); warn != "" {
+				var aborted bool
+				a.sbWarnOnce.Do(func() {
+					if !common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: warn}) {
+						aborted = true
+					}
+				})
+				if aborted {
+					return
 				}
-			})
-			if aborted {
-				return
 			}
 		}
 
 		var lastSig string
 		repeatCount := 0
+		step := 0
+		forceWrapUp := false
 
 		for {
+			step++
 			if !a.syncMCP(ctx, out) {
 				return
 			}
-			if err := a.maybeCompact(ctx, out); err != nil {
-				if ctx.Err() != nil {
+			if !a.isSubagent {
+				if err := a.maybeCompact(ctx, out); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					common.TrySend[AgentEvent](ctx, out, AgentEventError{Error: err})
 					return
 				}
-				common.TrySend[AgentEvent](ctx, out, AgentEventError{Error: err})
-				return
 			}
 
-			turn, err := a.runStepWithRecovery(ctx, out)
+			allowTools := !forceWrapUp && (a.maxSteps <= 0 || step < a.maxSteps)
+			if a.isSubagent && !allowTools {
+				if !common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: "Summarizing findings..."}) {
+					return
+				}
+			}
+
+			turn, err := a.runStepWithRecovery(ctx, out, allowTools)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -357,7 +390,23 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				common.TrySend[AgentEvent](ctx, out, AgentEventError{Error: err})
 				return
 			}
+
+			if !allowTools {
+				if turn.content.Len() == 0 {
+					common.TrySend[AgentEvent](ctx, out, AgentEventError{
+						Error: errors.New("subagent reached step limit without producing a summary"),
+					})
+					return
+				}
+				a.finalText = turn.content.String()
+				common.TrySend[AgentEvent](ctx, out, AgentEventDone{
+					TokenCount: a.memory.GetTokenCount(),
+				})
+				return
+			}
+
 			if len(turn.toolCalls) == 0 {
+				a.finalText = turn.content.String()
 				common.TrySend[AgentEvent](ctx, out, AgentEventDone{
 					TokenCount: a.memory.GetTokenCount(),
 				})
@@ -371,18 +420,32 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				lastSig = sig
 				repeatCount = 1
 			}
-			if repeatCount >= maxDuplicateToolCalls {
-				common.TrySend[AgentEvent](ctx, out, AgentEventError{
-					Error: fmt.Errorf("agent stopped after repeating identical tool call %q %d times", turn.toolCalls[0].Name, repeatCount),
-				})
-				return
+
+			dupLimit := maxDuplicateToolCalls
+			if a.isSubagent {
+				dupLimit = maxSubagentDuplicateCalls
+			}
+			if repeatCount >= dupLimit {
+				if a.isSubagent {
+					forceWrapUp = true
+				} else {
+					common.TrySend[AgentEvent](ctx, out, AgentEventError{
+						Error: fmt.Errorf("agent stopped after repeating identical tool call %q %d times", turn.toolCalls[0].Name, repeatCount),
+					})
+					return
+				}
 			}
 
 			var extraNotes []string
 			if turn.err != "" {
 				extraNotes = append(extraNotes, fmt.Sprintf("[Warning: an additional tool call in your response failed to parse (%s) and was skipped]", turn.err))
 			}
-			if repeatCount == maxDuplicateToolCalls-1 {
+			if a.maxSteps > 0 && step == a.maxSteps-1 {
+				forceWrapUp = true
+				extraNotes = append(extraNotes, "[Note: Tool budget reached. Do NOT call any more tools; provide your concise final summary now based only on what you observed.]")
+			} else if forceWrapUp {
+				extraNotes = append(extraNotes, "[Note: Identical tool call repeated. Do NOT call any more tools; summarize what you observed so far or state what could not be found.]")
+			} else if repeatCount == dupLimit-1 {
 				extraNotes = append(extraNotes, "[Warning: you have issued the exact same tool call multiple times in a row. Inspect prior results and choose a different tool, arguments, or approach]")
 			}
 			if !a.executeToolCalls(ctx, turn, out, strings.Join(extraNotes, "\n")) {
@@ -393,13 +456,13 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 	return out, nil
 }
 
-func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEvent) (agentTurn, error) {
+func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEvent, allowTools bool) (agentTurn, error) {
 	var transient []openai.ChatCompletionMessageParamUnion
 	parseRetries := 0
 	overflowRetried := false
 
 	for {
-		turn, err := a.runOnce(ctx, out, transient)
+		turn, err := a.runOnce(ctx, out, transient, allowTools)
 		if err == nil {
 			return turn, nil
 		}
@@ -413,13 +476,15 @@ func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEve
 				Message: "Context limit hit; shrinking context and retrying...",
 			})
 			a.memory.TightenEstimator(0.80)
-			_ = a.maybeCompact(ctx, out)
+			if !a.isSubagent {
+				_ = a.maybeCompact(ctx, out)
+			}
 			a.memory.ForceShrink()
 			continue
 		}
 
 		var parseErr *recoverableParseError
-		if errors.As(err, &parseErr) && parseRetries < maxParseRetries {
+		if allowTools && errors.As(err, &parseErr) && parseRetries < maxParseRetries {
 			parseRetries++
 			common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
 				Message: fmt.Sprintf("Malformed tool call (%d/%d); requesting correction...", parseRetries, maxParseRetries),
@@ -505,6 +570,7 @@ func (a *AgentLoop) runOnce(
 	ctx context.Context,
 	out chan<- AgentEvent,
 	transient []openai.ChatCompletionMessageParamUnion,
+	allowTools bool,
 ) (agentTurn, error) {
 	a.parser.Reset()
 	a.turnSeq++
@@ -517,11 +583,16 @@ func (a *AgentLoop) runOnce(
 		messages = append(messages, transient...)
 	}
 
+	var openAITools []openai.ChatCompletionToolParam
+	if allowTools && a.tools != nil {
+		openAITools = a.tools.ToOpenAI()
+	}
+
 	responseCh := a.client.Invoke(
 		ctx,
 		a.model.Name,
 		messages,
-		a.tools.ToOpenAI(),
+		openAITools,
 		toClientSamplingParams(a.model.Params),
 	)
 
@@ -551,6 +622,15 @@ func (a *AgentLoop) runOnce(
 	}
 
 	emit := func(ev parser.Event) bool {
+		if !allowTools {
+			switch ev.Type {
+			case parser.ParserEventToolCallStart,
+				parser.ParserEventToolCallDelta,
+				parser.ParserEventToolCall,
+				parser.ParserEventToolCallError:
+				return true
+			}
+		}
 		ev = turn.absorb(ev)
 		switch ev.Type {
 		case parser.ParserEventDone:
@@ -591,6 +671,17 @@ func (a *AgentLoop) runOnce(
 					if !emit(ev) {
 						return agentTurn{}, ctx.Err()
 					}
+				}
+				if !allowTools {
+					if turn.finishReason == "length" && turn.content.Len() == 0 {
+						return agentTurn{}, fmt.Errorf("model response truncated (finish_reason: length) before producing output")
+					}
+					if turn.content.Len() > 0 {
+						if err := a.memory.AddAgentMessage(turn.content.String(), nil); err != nil {
+							return agentTurn{}, err
+						}
+					}
+					return turn, nil
 				}
 				if turn.finishReason == "length" && len(turn.toolCalls) > 0 {
 					closeDanglingUI("response truncated at token limit")
@@ -643,7 +734,106 @@ func (a *AgentLoop) runOnce(
 	}
 }
 
+type statusSinkKey struct{}
+
+func withStatusSink(ctx context.Context, out chan<- AgentEvent) context.Context {
+	if out == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, statusSinkKey{}, func(msg string) {
+		common.TrySend[AgentEvent](ctx, out, AgentEventStatus{Message: msg})
+	})
+}
+
+func emitStatus(ctx context.Context, msg string) {
+	if fn, ok := ctx.Value(statusSinkKey{}).(func(string)); ok && fn != nil {
+		fn(msg)
+	}
+}
+
+func (a *AgentLoop) runSubagent(ctx context.Context, req tools.SubagentRequest) (string, error) {
+	if a == nil || a.client == nil || a.sandbox == nil {
+		return "", errors.New("subagent is not initialized")
+	}
+
+	subReg := tools.NewRegistry()
+	subReg.Register(tools.NewListDirTool(a.sandbox))
+	subReg.Register(tools.NewReadFileTool(a.sandbox))
+	subReg.Register(tools.NewSearchTool(a.sandbox))
+
+	sysPrompt := subagentSystemPrompt
+	if dir := a.sandbox.Dir(); dir != "" {
+		sysPrompt += "\nWorking directory: " + dir
+	}
+
+	subModel := a.model
+	subMem := memory.NewContextManager(sysPrompt, subModel.Context, nil, subReg)
+
+	sub := &AgentLoop{
+		client:      a.client,
+		parser:      parser.NewParser(parser.DefaultConventions...),
+		tools:       subReg,
+		memory:      subMem,
+		sandbox:     a.sandbox,
+		model:       subModel,
+		ownsSandbox: false,
+		isSubagent:  true,
+		maxSteps:    subagentMaxSteps,
+	}
+
+	prompt := req.Task
+	if req.Path != "" && req.Path != "." {
+		prompt += "\nFocus on path: " + req.Path
+	}
+
+	subCtx, cancel := context.WithTimeout(ctx, subagentMaxDuration)
+	defer cancel()
+
+	ch, err := sub.Run(subCtx, prompt)
+	if err != nil {
+		return "", err
+	}
+
+	calls := 0
+	var runErr error
+	var done bool
+
+	for ev := range ch {
+		switch e := ev.(type) {
+		case AgentEventToolCallStart:
+			calls++
+			emitStatus(ctx, fmt.Sprintf("subagent (#%d): %s...", calls, e.Call.Name))
+		case AgentEventToolResult:
+			if e.Call.Name != "" {
+				if e.Result.MainArg != "" {
+					emitStatus(ctx, fmt.Sprintf("subagent (#%d): %s %s", calls, e.Call.Name, e.Result.MainArg))
+				} else {
+					emitStatus(ctx, fmt.Sprintf("subagent (#%d): %s done", calls, e.Call.Name))
+				}
+			}
+		case AgentEventStatus:
+			emitStatus(ctx, "subagent: "+e.Message)
+		case AgentEventError:
+			runErr = e.Error
+		case AgentEventDone:
+			done = true
+		}
+	}
+
+	if runErr != nil {
+		return "", runErr
+	}
+	if subErr := subCtx.Err(); subErr != nil {
+		return "", subErr
+	}
+	if !done {
+		return "", errors.New("subagent stream ended unexpectedly")
+	}
+	return strings.TrimSpace(sub.finalText), nil
+}
+
 func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out chan<- AgentEvent, trailingNote string) bool {
+	toolCtx := withStatusSink(ctx, out)
 	for i, tc := range turn.toolCalls {
 		select {
 		case <-ctx.Done():
@@ -651,7 +841,7 @@ func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out ch
 		default:
 		}
 
-		result, err := a.callTool(ctx, tc)
+		result, err := a.callTool(toolCtx, tc)
 		if err != nil {
 			result = tools.ToolCallResult{
 				Content: err.Error(),
@@ -707,69 +897,6 @@ func (a *AgentLoop) callTool(ctx context.Context, tc parser.ToolCall) (tools.Too
 	}
 
 	return t.Call(ctx, prepared)
-}
-
-func coerceArgsForSchema(rawArgs string, schema map[string]any) string {
-	if schema == nil {
-		return rawArgs
-	}
-	props, ok := schema["properties"].(map[string]any)
-	if !ok {
-		return rawArgs
-	}
-
-	dec := json.NewDecoder(strings.NewReader(rawArgs))
-	dec.UseNumber()
-	var argsMap map[string]any
-	if err := dec.Decode(&argsMap); err != nil || argsMap == nil {
-		return rawArgs
-	}
-
-	changed := false
-	for k, v := range argsMap {
-		propSchema, ok := props[k].(map[string]any)
-		if !ok {
-			continue
-		}
-		typ, _ := propSchema["type"].(string)
-		s, isStr := v.(string)
-		if !isStr {
-			continue
-		}
-		switch typ {
-		case "integer":
-			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
-				argsMap[k] = n
-				changed = true
-			}
-		case "number":
-			if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
-				argsMap[k] = f
-				changed = true
-			}
-		case "boolean":
-			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
-				argsMap[k] = b
-				changed = true
-			}
-		case "object", "array":
-			subDec := json.NewDecoder(strings.NewReader(s))
-			subDec.UseNumber()
-			var sub any
-			if subDec.Decode(&sub) == nil {
-				argsMap[k] = sub
-				changed = true
-			}
-		}
-	}
-	if !changed {
-		return rawArgs
-	}
-	b, err := json.Marshal(argsMap)
-	if err != nil {
-		return rawArgs
-	}
-	return string(b)
 }
 
 func toolCallsSignature(calls []parser.ToolCall) string {
