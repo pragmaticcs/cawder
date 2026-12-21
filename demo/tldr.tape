@@ -4,9 +4,9 @@ Set Theme "GruvboxDark"
 Set MarginFill "#282828"
 Set WindowBar Colorful
 Set BorderRadius 10
-Set Margin 20
-Set Width 1200
-Set Height 600
+Set Margin 10
+Set Width 1400
+Set Height 800
 Set FontSize 18
 Set TypingSpeed 70ms
 Set CursorBlink false
@@ -15,7 +15,7 @@ Type "cawder"
 Enter
 Sleep 2s
 
-Type "Please provide a TLDR of this repo."
+Type "Please analyze the codebase and provide a summary"
 Enter
 
-Sleep 15s
+Sleep 20s
