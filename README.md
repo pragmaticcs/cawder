@@ -18,7 +18,7 @@
 - **Agent Capabilities**: provides the model with tools for reading, writing, editing files, command execution, and persistent memory. Commands can run inside a bubblewrap sandbox.
 - **Plug and Play Design**: supports most LLM inference engines that expose an OpenAI-compatible API, allowing for use with both local and cloud models. 
 - **Simple Configuration**: uses one `conf.toml` file in your OS user config directory (`~/.config/cawder/`) for specifying models, servers, context window, API keys, and sandbox settings.
-- **Familiar UI**: features a minimal TUI optimized for speed providing the features that you actually need: markdown rendering, model selection menu, resuming sessions.  
+- **TUI & Headless CLI**: minimal TUI optimized for speed (markdown rendering, model selector, session resuming), plus a scriptable `-p` / piped-stdin mode with `text` or `jsonl` output.
 - **Persistent Memory**: sessions are archived as JSONL transcripts, the agent maintains topic-keyed long-term memory, and old contexts are compacted automatically when they approach the window limit.
 - **Built for Speed**: implemented in Go to leverage its concurrency capabilities and efficient I/O operations.
 - **Minimal Dependencies**: utilizes the popular [Bubble Tea](https://github.com/charmbracelet/bubbletea) TUI framework and the official [OpenAI Go API Library](https://github.com/openai/openai-go). 
@@ -54,9 +54,41 @@ cawder
 
 Using the harness with a local model requires OpenAI-compatible server running on your machine or network. 
 
+## Usage
+
+```sh
+cawder                                        # Launch interactive TUI
+cawder -m qwen                                # TUI with a specific model profile
+cawder -p "explain internal/core/parser"      # Headless one-shot
+git diff | cawder -p "review for bugs"        # Combine prompt with piped stdin
+cawder -p -c "fix the issue you found"        # Continue the latest project session
+cawder -p --output jsonl "run the test suite" # Stream newline-delimited JSON events
+```
+
+In `text` mode, only the final response goes to `stdout` (progress, reasoning, and tool logs go to `stderr`; `-q` silences them). Headless runs persist to a session unless `--no-session` is set, skip untrusted project MCP servers, and deny MCP tools requiring approval unless `--allow-mcp` is passed (`require_approval = "never"` and `auto_approve` still run automatically).
+
+<details>
+<summary>CLI flags (<code>cawder -h</code>)</summary>
+
+Flags must appear before any positional prompt.
+
+| Flag | Description |
+| :--- | :--- |
+| `-p, --print` | Run headless (print response and exit) |
+| `-m, --model <name>` | Model key from `conf.toml` to use |
+| `-c, --continue` | Continue the most recent project session (headless) |
+| `-s, --session <id>` | Resume a specific project session ID (headless) |
+| `--no-session` | Do not persist the session transcript (headless) |
+| `--output <fmt>` | Output format: `text` (default) or `jsonl` |
+| `--no-mcp` | Disable MCP servers for this run (headless) |
+| `--allow-mcp` | Auto-approve unsandboxed MCP tool calls (headless) |
+| `-q, --quiet` | Suppress status, reasoning, and tool logs on `stderr` |
+
+</details>
+
 ## Configuration
 
-The main config lives in your OS user config directory (`~/.config/cawder/` on Linux, `~/Library/Application Support/cawder/` on macOS, `%AppData%\cawder\` on Windows). Add or remove model profiles and configure sandbox/sampling parameters by editing the `conf.toml` file there:
+The main config lives in your OS user config directory (`~/.config/cawder/` on Linux). Add or remove model profiles and configure sandbox/sampling parameters by editing the `conf.toml` file there:
 
 ```toml
 selected = "qwen" # default model profile
