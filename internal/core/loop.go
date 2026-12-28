@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/openai/openai-go"
 	"github.com/pragmaticcs/cawder/internal/core/client"
@@ -21,7 +23,7 @@ import (
 
 const (
 	maxParseRetries           = 4
-	maxDuplicateToolCalls     = 8
+	maxDuplicateToolCalls     = 4
 	maxSubagentDuplicateCalls = 3
 	compactionMaxTokens       = 2048
 	subagentMaxSteps          = 10
@@ -355,8 +357,9 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 			}
 		}
 
-		var lastSig string
+		var prevSig, lastSig string
 		repeatCount := 0
+		altCount := 0
 		step := 0
 		forceWrapUp := false
 
@@ -366,7 +369,7 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				return
 			}
 			if !a.isSubagent {
-				if err := a.maybeCompact(ctx, out); err != nil {
+				if _, err := a.maybeCompact(ctx, out); err != nil {
 					if ctx.Err() != nil {
 						return
 					}
@@ -414,23 +417,36 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 			}
 
 			sig := toolCallsSignature(turn.toolCalls)
-			if sig == lastSig {
+			switch {
+			case sig == lastSig:
 				repeatCount++
-			} else {
-				lastSig = sig
+				altCount = 0
+			case prevSig != "" && sig == prevSig:
+				altCount++
 				repeatCount = 1
+				prevSig, lastSig = lastSig, sig
+			default:
+				altCount = 0
+				repeatCount = 1
+				prevSig, lastSig = lastSig, sig
 			}
 
 			dupLimit := maxDuplicateToolCalls
 			if a.isSubagent {
 				dupLimit = maxSubagentDuplicateCalls
 			}
-			if repeatCount >= dupLimit {
+			skipExec := false
+			if repeatCount >= dupLimit || altCount >= dupLimit {
 				if a.isSubagent {
 					forceWrapUp = true
+					skipExec = true
 				} else {
+					reason := fmt.Sprintf("agent stopped after repeating identical tool call %q %d times", turn.toolCalls[0].Name, repeatCount)
+					if altCount >= dupLimit {
+						reason = fmt.Sprintf("agent stopped after alternating duplicate tool calls ending with %q", turn.toolCalls[0].Name)
+					}
 					common.TrySend[AgentEvent](ctx, out, AgentEventError{
-						Error: fmt.Errorf("agent stopped after repeating identical tool call %q %d times", turn.toolCalls[0].Name, repeatCount),
+						Error: errors.New(reason),
 					})
 					return
 				}
@@ -444,11 +460,13 @@ func (a *AgentLoop) Run(ctx context.Context, prompt string) (<-chan AgentEvent, 
 				forceWrapUp = true
 				extraNotes = append(extraNotes, "[Note: Tool budget reached. Do NOT call any more tools; provide your concise final summary now based only on what you observed.]")
 			} else if forceWrapUp {
-				extraNotes = append(extraNotes, "[Note: Identical tool call repeated. Do NOT call any more tools; summarize what you observed so far or state what could not be found.]")
-			} else if repeatCount == dupLimit-1 {
-				extraNotes = append(extraNotes, "[Warning: you have issued the exact same tool call multiple times in a row. Inspect prior results and choose a different tool, arguments, or approach]")
+				extraNotes = append(extraNotes, "[Note: Duplicate tool call loop detected. Do NOT call any more tools; summarize what you observed so far or state what could not be found.]")
+			} else if repeatCount >= 2 && repeatCount < dupLimit {
+				extraNotes = append(extraNotes, "[Warning: you have issued the exact same tool call multiple times in a row. Inspect prior results and choose a different tool, arguments, or approach.]")
+			} else if altCount >= 2 && altCount < dupLimit {
+				extraNotes = append(extraNotes, "[Warning: you are alternating between the same tool calls without progress. Inspect prior results and try a different approach.]")
 			}
-			if !a.executeToolCalls(ctx, turn, out, strings.Join(extraNotes, "\n")) {
+			if !a.executeToolCalls(ctx, turn, out, strings.Join(extraNotes, "\n"), skipExec) {
 				return
 			}
 		}
@@ -476,10 +494,13 @@ func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEve
 				Message: "Context limit hit; shrinking context and retrying...",
 			})
 			a.memory.TightenEstimator(0.80)
+			compacted := false
 			if !a.isSubagent {
-				_ = a.maybeCompact(ctx, out)
+				compacted, _ = a.maybeCompact(ctx, out)
 			}
-			a.memory.ForceShrink()
+			if !compacted {
+				a.memory.ForceShrink()
+			}
 			continue
 		}
 
@@ -489,10 +510,7 @@ func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEve
 			common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
 				Message: fmt.Sprintf("Malformed tool call (%d/%d); requesting correction...", parseRetries, maxParseRetries),
 			})
-			snippet := parseErr.rawText
-			if len(snippet) > 800 {
-				snippet = snippet[:800] + "..."
-			}
+			snippet := tailSnippetUTF8(parseErr.rawText, 800)
 			transient = []openai.ChatCompletionMessageParamUnion{
 				openai.AssistantMessage(snippet),
 				openai.UserMessage(fmt.Sprintf(
@@ -507,6 +525,17 @@ func (a *AgentLoop) runStepWithRecovery(ctx context.Context, out chan<- AgentEve
 	}
 }
 
+func tailSnippetUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := len(s) - maxBytes
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	return "..." + s[cut:]
+}
+
 type recoverableParseError struct {
 	reason  string
 	rawText string
@@ -516,10 +545,10 @@ func (e *recoverableParseError) Error() string {
 	return fmt.Sprintf("tool call error: %s", e.reason)
 }
 
-func (a *AgentLoop) maybeCompact(ctx context.Context, out chan<- AgentEvent) error {
+func (a *AgentLoop) maybeCompact(ctx context.Context, out chan<- AgentEvent) (bool, error) {
 	plan, needed := a.memory.NeedsCompaction()
 	if !needed {
-		return nil
+		return false, nil
 	}
 
 	common.TrySend[AgentEvent](ctx, out, AgentEventStatus{
@@ -538,16 +567,19 @@ func (a *AgentLoop) maybeCompact(ctx context.Context, out chan<- AgentEvent) err
 	rawSummary, _, err := a.client.Complete(ctx, a.model.Name, plan.Messages, maxOut, sampling)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
-		return nil
+		return false, nil
 	}
 
 	summary := stripReasoningTags(rawSummary)
 	if summary == "" {
-		return nil
+		return false, nil
 	}
-	return a.memory.ApplyCompaction(plan.CompactEnd, summary)
+	if err := a.memory.ApplyCompaction(plan.CompactEnd, summary); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func toClientSamplingParams(p *config.AgentModelSamplingParams) client.SamplingParams {
@@ -562,6 +594,7 @@ func toClientSamplingParams(p *config.AgentModelSamplingParams) client.SamplingP
 		RepetitionPenalty: p.RepetitionPenalty,
 		PresencePenalty:   p.PresencePenalty,
 		FrequencyPenalty:  p.FrequencyPenalty,
+		ReasoningEffort:   p.ReasoningEffort,
 		Extra:             p.Extra,
 	}
 }
@@ -832,7 +865,7 @@ func (a *AgentLoop) runSubagent(ctx context.Context, req tools.SubagentRequest) 
 	return strings.TrimSpace(sub.finalText), nil
 }
 
-func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out chan<- AgentEvent, trailingNote string) bool {
+func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out chan<- AgentEvent, trailingNote string, skipExec bool) bool {
 	toolCtx := withStatusSink(ctx, out)
 	for i, tc := range turn.toolCalls {
 		select {
@@ -841,11 +874,20 @@ func (a *AgentLoop) executeToolCalls(ctx context.Context, turn agentTurn, out ch
 		default:
 		}
 
-		result, err := a.callTool(toolCtx, tc)
-		if err != nil {
+		var result tools.ToolCallResult
+		var err error
+		if skipExec {
 			result = tools.ToolCallResult{
-				Content: err.Error(),
+				Content: "skipped duplicate tool call",
 				Error:   true,
+			}
+		} else {
+			result, err = a.callTool(toolCtx, tc)
+			if err != nil {
+				result = tools.ToolCallResult{
+					Content: err.Error(),
+					Error:   true,
+				}
 			}
 		}
 
@@ -907,7 +949,21 @@ func toolCallsSignature(calls []parser.ToolCall) string {
 		}
 		b.WriteString(tc.Name)
 		b.WriteByte(':')
-		b.WriteString(strings.TrimSpace(tc.Arguments))
+		args := strings.TrimSpace(tc.Arguments)
+		if args != "" {
+			dec := json.NewDecoder(strings.NewReader(args))
+			dec.UseNumber()
+			var v any
+			if err := dec.Decode(&v); err == nil {
+				var extra any
+				if errors.Is(dec.Decode(&extra), io.EOF) {
+					if norm, mErr := json.Marshal(v); mErr == nil {
+						args = string(norm)
+					}
+				}
+			}
+		}
+		b.WriteString(args)
 	}
 	return b.String()
 }

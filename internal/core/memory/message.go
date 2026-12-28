@@ -56,14 +56,13 @@ func (m Message) ToOpenAI() (openai.ChatCompletionMessageParamUnion, error) {
 				})
 			}
 		}
-		return openai.ChatCompletionMessageParamUnion{
-			OfAssistant: &openai.ChatCompletionAssistantMessageParam{
-				Content: openai.ChatCompletionAssistantMessageParamContentUnion{
-					OfString: openai.String(m.Content),
-				},
-				ToolCalls: toolCalls,
-			},
-		}, nil
+		assistant := &openai.ChatCompletionAssistantMessageParam{ToolCalls: toolCalls}
+		if m.Content != "" || len(toolCalls) == 0 {
+			assistant.Content = openai.ChatCompletionAssistantMessageParamContentUnion{
+				OfString: openai.String(m.Content),
+			}
+		}
+		return openai.ChatCompletionMessageParamUnion{OfAssistant: assistant}, nil
 	default:
 		return openai.ChatCompletionMessageParamUnion{}, fmt.Errorf("unknown role %q", m.Role)
 	}
@@ -110,9 +109,6 @@ func FromOpenAI(u openai.ChatCompletionMessageParamUnion) (Message, error) {
 		return Message{}, fmt.Errorf("openai message union has no recognized variant set")
 	}
 }
-
-// CharCount returns the approximate UTF-8 byte footprint of a message,
-// matching tool-schema byte sizing and accounting for template framing.
 func (m Message) CharCount() int {
 	count := 24 + len(m.Content) + len(m.ToolCallID)
 	for _, tc := range m.ToolCalls {

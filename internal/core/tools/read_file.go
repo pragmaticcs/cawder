@@ -86,14 +86,14 @@ func (t *ReadFileTool) Call(ctx context.Context, args json.RawMessage) (ToolCall
 			break
 		}
 
-		entry := fmt.Sprintf("%6d\t%s\n", lineNo, raw)
+		entry := fmt.Sprintf("%4d | %s\n", lineNo, raw)
 		if b.Len()+len(entry) > maxToolOutputBytes {
 			if linesReturned == 0 {
 				n := min(len(raw), max(0, maxToolOutputBytes-16))
 				for n > 0 && !utf8.RuneStart(raw[n]) {
 					n--
 				}
-				fmt.Fprintf(&b, "%6d\t%s...\n", lineNo, raw[:n])
+				fmt.Fprintf(&b, "%4d | %s...\n", lineNo, raw[:n])
 				linesReturned++
 			}
 			more = true

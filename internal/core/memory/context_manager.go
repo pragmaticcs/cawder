@@ -758,7 +758,6 @@ func (m *ContextManager) fitToBudgetLocked(msgs []Message, budget int) ([]Messag
 		return nil, fmt.Errorf("context too small for system prompt and tools (budget=%d tokens)", budget)
 	}
 
-	// First shrink oversized tool messages, then non-system messages if needed.
 	for _, pass := range []Role{RoleTool, ""} {
 		for i := 1; i < len(fitted); i++ {
 			if m.estimatePromptTokensLocked(fitted) <= budget {
@@ -767,15 +766,33 @@ func (m *ContextManager) fitToBudgetLocked(msgs []Message, budget int) ([]Messag
 			if pass != "" && fitted[i].Role != pass {
 				continue
 			}
-			overTokens := m.estimatePromptTokensLocked(fitted) - budget
-			if overTokens <= 0 {
-				return fitted, nil
-			}
-			// Convert token excess conservatively to byte allowance.
-			cutBytes := max(512, overTokens*4)
 			if len(fitted[i].Content) > 256 {
+				overTokens := m.estimatePromptTokensLocked(fitted) - budget
+				if overTokens <= 0 {
+					return fitted, nil
+				}
+				cutBytes := max(512, overTokens*4)
 				target := max(128, len(fitted[i].Content)-cutBytes)
 				fitted[i].Content = headTailTruncate(fitted[i].Content, target)
+			}
+			if pass == "" && len(fitted[i].ToolCalls) > 0 {
+				var cloned []ToolCall
+				for j := range fitted[i].ToolCalls {
+					overTokens := m.estimatePromptTokensLocked(fitted) - budget
+					if overTokens <= 0 {
+						return fitted, nil
+					}
+					if len(fitted[i].ToolCalls[j].Arguments) <= 256 {
+						continue
+					}
+					if cloned == nil {
+						cloned = slices.Clone(fitted[i].ToolCalls)
+						fitted[i].ToolCalls = cloned
+					}
+					cutBytes := max(512, overTokens*4)
+					target := max(128, len(cloned[j].Arguments)-cutBytes)
+					cloned[j].Arguments = truncateJSONArgs(cloned[j].Arguments, target)
+				}
 			}
 		}
 	}
@@ -784,6 +801,16 @@ func (m *ContextManager) fitToBudgetLocked(msgs []Message, budget int) ([]Messag
 		return nil, fmt.Errorf("context too small for prompt (budget=%d tokens)", budget)
 	}
 	return fitted, nil
+}
+
+func truncateJSONArgs(raw string, target int) string {
+	wrapper, err := json.Marshal(struct {
+		Truncated string `json:"_truncated"`
+	}{Truncated: headTailTruncate(raw, max(64, target))})
+	if err == nil && len(wrapper) < len(raw) {
+		return string(wrapper)
+	}
+	return `{"_truncated":true}`
 }
 
 func sanitizeToolMessages(msgs []Message) []Message {

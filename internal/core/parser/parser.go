@@ -1001,7 +1001,13 @@ func (p *Parser) feedNativeToolCall(d ToolCallDeltaRaw) []Event {
 
 	c.started = true
 	p.assignNativeCallID(c, d.ID)
-	c.name += d.Name
+	if d.Name != "" {
+		if c.name == "" {
+			c.name = d.Name
+		} else if d.Name != c.name {
+			c.name += d.Name
+		}
+	}
 
 	if !c.overflowed && d.Arguments != "" {
 		if c.args.Len()+len(d.Arguments) > p.MaxCaptureBytes {

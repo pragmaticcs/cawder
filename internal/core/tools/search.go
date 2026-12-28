@@ -72,11 +72,7 @@ func (t *SearchTool) Call(ctx context.Context, args json.RawMessage) (ToolCallRe
 		}
 		defer f.Close()
 
-		displayPath := fsPath
-		if info.IsDir() && slashRel != "." {
-			displayPath = strings.TrimPrefix(fsPath, slashRel+"/")
-		}
-		displayPath = filepath.FromSlash(displayPath)
+		displayPath := filepath.FromSlash(fsPath)
 
 		scanner := bufio.NewScanner(f)
 		scanner.Buffer(make([]byte, 64*1024), maxSearchLineBytes)
